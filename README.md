@@ -89,6 +89,10 @@ flowchart TD
 | **История и датчики** | `spruthubctl history <ID> [char] [--days N]` | `sprut_get_history` | Выгрузка временных рядов, расчет аналитики (min/max/avg/delta) и дневных сводок. |
 | **Сценарии** | `spruthubctl scenarios [-s query]` | `sprut_list_scenarios` | Список настроенных сценариев автоматизации и их статус. |
 | | `spruthubctl scenario run <name_or_idx>` | `sprut_run_scenario` | Запуск сценария автоматизации по имени или индексу. |
+| | — | `sprut_get_scenario` | Полное содержимое сценария с `data` и SHA-256 fingerprint. |
+| | — | `sprut_create_scenario` | Dry-run по умолчанию; создание только неактивного сценария. |
+| | — | `sprut_update_scenario` | Обновление по `expected_fingerprint` с read-back после записи. |
+| | — | `sprut_delete_scenario` | Dry-run по умолчанию; требует fingerprint и точное имя. |
 | **Диагностика** | `spruthubctl logs [--count N] [--level LVL]` | `sprut_get_logs` | Просмотр системных логов контроллера и ошибок драйверов. |
 | | `spruthubctl extensions` | `sprut_list_extensions` | Статус всех протокольных расширений (Zigbee, BLE, HomeKit, MQTT и др.). |
 | **Каталог шаблонов**| `spruthubctl catalog list [-s query]` | `sprut_list_catalog` | Поиск и просмотр шаблонов поддерживаемых устройств в каталоге. |

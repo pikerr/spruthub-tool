@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "spruthubctl"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-level semantic CLI and MCP integration for SprutHub smart home"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,15 @@ spruthubctl = "cli:main"
 sprut = "cli:main"
 spruthub-cli = "cli:main"
 spruthub-mcp = "server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.3",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
