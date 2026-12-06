@@ -40,7 +40,13 @@ SERIAL = config.get("serial", None)
 if not TOKEN:
     logger.warning("SPRUTHUB_TOKEN is not set. Tools requiring hub communication will fail until configured.")
 
-client = SprutHubClient(ws_url=WS_URL, token=TOKEN, serial=SERIAL)
+client = SprutHubClient(
+    ws_url=WS_URL,
+    token=TOKEN,
+    serial=SERIAL,
+    cid=config.get("cid"),
+    request_timeout=float(config.get("timeout", 20.0)),
+)
 
 # Initialize MCP Server
 app = MCPServer(
