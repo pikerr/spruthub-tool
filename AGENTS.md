@@ -4,7 +4,7 @@ This repository provides on-demand SprutHub smart home integration via `spruttoo
 
 ## Key Paths
 
-- Active agent skill: `skills/spruttool/SKILL.md` (`skills/spruthub/SKILL.md` is legacy — do not edit)
+- Active agent skill: `skills/spruttool/SKILL.md`
 - CLI entrypoint & command contract: `cli.py` (live schema: `spruttool schema --json`)
 - Manifest v2 roadmap & constraints: `docs/wayfinder/MAP.md`
 - Tests: `tests/test_manifest_v2.py`
