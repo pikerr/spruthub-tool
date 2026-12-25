@@ -87,6 +87,10 @@ def load_config() -> dict[str, Any]:
             config["token"] = os.environ[f"{prefix}TOKEN"]
         if os.environ.get(f"{prefix}SERIAL"):
             config["serial"] = os.environ[f"{prefix}SERIAL"]
+        if os.environ.get(f"{prefix}CID"):
+            config["cid"] = os.environ[f"{prefix}CID"]
+        if os.environ.get(f"{prefix}TIMEOUT"):
+            config["timeout"] = os.environ[f"{prefix}TIMEOUT"]
 
     # Determine and normalize final ws_url
     raw_host = config.get("host") or config.get("ip") or config.get("ws_url") or "127.0.0.1"
@@ -96,10 +100,19 @@ def load_config() -> dict[str, Any]:
 
 
 class SprutHubClient:
-    def __init__(self, ws_url: str, token: str, serial: Optional[str] = None):
+    def __init__(
+        self,
+        ws_url: str,
+        token: str,
+        serial: Optional[str] = None,
+        cid: Optional[str] = None,
+        request_timeout: float = 20.0,
+    ):
         self.ws_url = ws_url
         self.token = token
         self.serial = serial
+        self.cid = cid
+        self.request_timeout = request_timeout
         self._ws = None
         self._req_id = 0
         self._lock = asyncio.Lock()
@@ -110,7 +123,8 @@ class SprutHubClient:
                 self.ws_url,
                 subprotocols=["json-rpc"],
                 origin="http://spruthub.local",
-                max_size=20 * 1024 * 1024
+                max_size=20 * 1024 * 1024,
+                open_timeout=self.request_timeout,
             )
 
     async def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -133,11 +147,15 @@ class SprutHubClient:
                 }
                 if self.serial:
                     msg["serial"] = self.serial
-                
+                if self.cid:
+                    msg["cid"] = self.cid
+
                 await self._ws.send(json.dumps(msg))
-                
+
                 while True:
-                    resp_text = await self._ws.recv()
+                    resp_text = await asyncio.wait_for(
+                        self._ws.recv(), timeout=self.request_timeout
+                    )
                     data = json.loads(resp_text)
                     
                     # Skip background event frames and wait for response matching our request ID
@@ -148,6 +166,9 @@ class SprutHubClient:
                         if len(parts) == 2 and parts[0] in res and parts[1] in res[parts[0]]:
                             return res[parts[0]][parts[1]]
                         return res
+            except TimeoutError:
+                self._ws = None
+                raise
             except (websockets.ConnectionClosed, OSError) as e:
                 self._ws = None
                 raise RuntimeError(f"SprutHub connection lost: {e}") from e
