@@ -60,6 +60,8 @@ def get_client() -> SprutHubClient:
         ws_url=config.get("ws_url", "ws://127.0.0.1/spruthub"),
         token=token,
         serial=config.get("serial"),
+        cid=config.get("cid"),
+        request_timeout=float(config.get("timeout", 20.0)),
     )
 
 
