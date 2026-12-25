@@ -14,7 +14,7 @@ try:
 except ImportError:
     print(
         "Error: 'mcp' package is required to run the MCP server daemon.\n"
-        "Run via: uvx --from git+https://github.com/pikerr/spruthubctl[mcp] spruthub-mcp\n"
+        "Run via: uvx --from git+https://github.com/pikerr/spruthub-tool[mcp] spruthub-mcp\n"
         "Or install dependencies with: uv pip install '.[mcp]' (or pip install 'spruthubctl[mcp]')",
         file=sys.stderr,
     )

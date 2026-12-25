@@ -26,13 +26,13 @@
 
 ### Если вы используете AI-агента (Antigravity, Claude Code, Cursor, Cline):
 Просто отправьте вашему ассистенту сообщение со ссылкой на репозиторий:
-> «Установи SprutHub из https://github.com/pikerr/spruthubctl. Мой хост: `192.168.1.100`, локальный пароль: `ВАШ_ПАРОЛЬ`»
+> «Установи spruthubctl из https://github.com/pikerr/spruthub-tool. Мой хост: `192.168.1.100`, локальный пароль: `ВАШ_ПАРОЛЬ`»
 
 Агент прочитает [AGENTS.md](AGENTS.md) и выполнит всё сам за один шаг.
 
 ### Установка вручную в терминале:
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
 ```
 *(Для регистрации MCP-сервера в Claude Desktop / Cursor добавьте флаг `--mcp`)*.
 
@@ -112,12 +112,12 @@ flowchart TD
 
 Для работы требуется всего два параметра: **IP-адрес (или хост) хаба** и **локальный пароль**.
 
-Конфигурация автоматически определяется по цепочке:
+Конфигурация автоматически определяется по цепочке (от высшего приоритета к низшему):
 1. Переменные окружения (`SPRUTHUBCTL_HOST` / `SPRUTHUB_HOST` и `SPRUTHUBCTL_TOKEN` / `SPRUTHUB_TOKEN`).
-2. Системный файл конфигурации:
+2. Локальный файл `./config.json` в рабочей директории.
+3. Системный файл конфигурации:
    * Linux / macOS: `~/.config/spruthubctl/config.json` (или `~/.config/spruthub/config.json`)
    * Windows: `%APPDATA%\spruthubctl\config.json` (или `%APPDATA%\spruthub\config.json`)
-3. Локальный файл `./config.json` в рабочей директории.
 
 Пример `config.json`:
 ```json
@@ -138,7 +138,7 @@ flowchart TD
 
 Ничего вручную копировать не нужно:
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
 ```
 Команда автоматически:
 1. Сохранит данные в `~/.config/spruthubctl/config.json` с правами доступа `600`.
@@ -154,7 +154,7 @@ uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host 
 #### Автоматическая регистрация (Рекомендуется):
 Одной командой зарегистрирует сервер в Claude Desktop и/или Cursor (с сохранением резервной копии старого конфига):
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install-mcp --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install-mcp --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
 ```
 *(Либо передайте флаг `--mcp` при первой установке: `spruthubctl install --mcp`, и утилита настроит и Skill, и Claude Desktop сразу)*.
 
@@ -165,7 +165,7 @@ uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install-mcp --h
   "mcpServers": {
     "spruthub": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/pikerr/spruthubctl[mcp]", "spruthub-mcp"],
+      "args": ["--from", "git+https://github.com/pikerr/spruthub-tool[mcp]", "spruthub-mcp"],
       "env": {
         "SPRUTHUB_HOST": "192.168.1.100",
         "SPRUTHUB_TOKEN": "ВАШ_ЛОКАЛЬНЫЙ_ПАРОЛЬ"

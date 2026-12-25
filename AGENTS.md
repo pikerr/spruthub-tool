@@ -17,7 +17,7 @@ If the user did not provide them, ask the user for their SprutHub IP and local p
 Once you have the host and token, execute:
 
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host <HOST> --token <TOKEN>
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install --host <HOST> --token <TOKEN>
 ```
 
 *(Add `--mcp` if the user also requested MCP integration for Claude Desktop or Cursor).*
@@ -33,7 +33,7 @@ uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host 
 After installation, interact with SprutHub on-demand via `spruthubctl` (fast, 0 background daemon RAM):
 
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl <command> [args]
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl <command> [args]
 ```
 
 *(Alias `sprut` is also available when installed locally).*

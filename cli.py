@@ -971,78 +971,78 @@ Always execute commands via `uvx` (or local `spruthubctl` / `sprut`) using `spru
 ### Command Format
 
 ```bash
-uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl <command> [args]
+uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl <command> [args]
 ```
 
 ## Quick Reference
 
 ### 1. Hub Status & Rooms
 * **Comprehensive summary dashboard:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl summary`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl summary`
 * **Hub info:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl info`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl info`
 * **List all rooms (with sensor readings):**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl rooms`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl rooms`
 * **Create room:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl room create <name>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room create <name>`
 * **Rename room:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl room rename <id_or_name> <new_name>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room rename <id_or_name> <new_name>`
 * **Delete room:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl room delete <id_or_name> --yes`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room delete <id_or_name> --yes`
 
 ### 2. Finding & Inspecting Devices
 * **List controllable devices in a specific room:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl devices --room <room_id>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl devices --room <room_id>`
 * **Search devices by name:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl devices --search "свет"`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl devices --search "свет"`
 * **Inspect full device characteristics:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl device <accessory_id>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl device <accessory_id>`
 
 ### 3. Historical Telemetry & Sensors
 * **List available characteristics for device:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl history <accessory_id>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id>`
 * **Get history for last 7 days:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl history <accessory_id> <name_or_cId> --days 7`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id> <name_or_cId> --days 7`
 * **Get history for last 24 hours:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl history <accessory_id> <name_or_cId> --hours 24`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id> <name_or_cId> --hours 24`
 
 ### 4. Scenarios & Automations
 * **List scenarios:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl scenarios`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl scenarios`
 * **Run scenario:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl scenario run <name_or_index>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl scenario run <name_or_index>`
 
 ### 5. Diagnostics, Logs & Extensions
 * **View recent logs:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl logs --count 50`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl logs --count 50`
 * **Filter logs by error or keyword:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl logs --level ERROR --search "zigbee"`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl logs --level ERROR --search "zigbee"`
 * **List extensions and protocols:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl extensions`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl extensions`
 * **Restart hub controller:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl restart --yes`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl restart --yes`
 
 ### 6. Templates & Device Catalog
 * **Search catalog templates:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl catalog list --search "Aubess"`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl catalog list --search "Aubess"`
 * **Inspect device template:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl catalog get <model_or_file>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl catalog get <model_or_file>`
 
 ### 7. Controlling Switches, Lights & Outlets
 * **Turn ON:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl switch <accessory_id> on`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl switch <accessory_id> on`
 * **Turn OFF:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl switch <accessory_id> off`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl switch <accessory_id> off`
 
 ### 8. Setting Characteristics (Brightness, Target Temp, Modes)
 * **Set specific value:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl set <accessory_id> <service_id> <characteristic_id> <value>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl set <accessory_id> <service_id> <characteristic_id> <value>`
 
 ### 9. Setup & Installation
 * **Install or update credentials & skills:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install --host <host> --token <token>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install --host <host> --token <token>`
 * **Register MCP in Claude Desktop / Cursor:**
-  `uvx --from git+https://github.com/pikerr/spruthubctl spruthubctl install-mcp --host <host> --token <token>`
+  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install-mcp --host <host> --token <token>`
 
 ## Guidelines for the Agent
 1. If the user asks about a room (e.g., "что включено в кабинете?"), run `spruthubctl rooms` to get the `room_id`, then `spruthubctl devices --room <id>` to see the exact state.
@@ -1229,7 +1229,7 @@ def register_mcp_server(config_path: Path, host: str, token: str, client_name: s
         "command": "uvx",
         "args": [
             "--from",
-            "git+https://github.com/pikerr/spruthubctl[mcp]",
+            "git+https://github.com/pikerr/spruthub-tool[mcp]",
             "spruthub-mcp"
         ],
         "env": {
