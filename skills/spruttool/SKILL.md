@@ -19,8 +19,9 @@ First invocation in a session may use `uvx --refresh`; omit `--refresh` for subs
 
 ## Auth Resolution
 
-1. ENV: `SPRUTHUBCTL_HOST`/`SPRUTHUBCTL_TOKEN` or `SPRUTHUB_HOST`/`SPRUTHUB_TOKEN`
-2. Config: `~/.config/spruthubctl/config.json` (`0600`), fallback `~/.config/spruthub/config.json`
+1. ENV: `SPRUTHUBCTL_*` / `SPRUTHUB_*` (`HOST`/`IP`/`WS_URL`, `TOKEN`, optional `SERIAL`, `CID`, `TIMEOUT`)
+2. Local: `./config.json`
+3. Config: `~/.config/spruthubctl/config.json` (`0600`), fallback `~/.config/spruthub/config.json`
 
 ## Required Protocol
 
@@ -33,8 +34,6 @@ First invocation in a session may use `uvx --refresh`; omit `--refresh` for subs
 - Read: `info`, `summary`, `rooms`, `devices`, `device`, `history`, `scenarios`, `logs`, `extensions`, `catalog list|get`, `diag` (`doctor`).
 - Mutate: `switch`, `set`, `scenario run`, `room create|rename|delete`, `restart`.
 - Local: `skill show|install`, `schema`, `install`, `install-mcp`.
-
-Use `spruttool schema --json` for exact arguments, flags, `mutates`, and `projection_fields`.
 
 ## Stop Rules
 
