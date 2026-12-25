@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run python -m unittest discover -s tests -v
+      - name: Check CLI error handling contract
+        run: |
+          ! grep -n 'sys\.exit(1)' cli.py
+          test "$(grep -cE 'print\(.*f?"Error:' cli.py)" -eq 1

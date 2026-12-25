@@ -3,9 +3,12 @@
 
 import argparse
 import asyncio
+from datetime import datetime
+import importlib.metadata
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 import unicodedata
@@ -15,6 +18,188 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
 from spruthub_client import SprutHubClient, load_config, normalize_ws_url
+
+DEFAULT_TIMEOUT = 30.0
+FORBIDDEN_FIELD_SEGMENTS = frozenset({"__proto__", "prototype", "constructor"})
+
+MUTATING_COMMANDS = frozenset({
+    "install",
+    "install-mcp",
+    "skill install",
+    "switch",
+    "set",
+    "scenario run",
+    "restart",
+    "room create",
+    "room rename",
+    "room delete",
+})
+
+LOCAL_COMMANDS = frozenset({
+    "install",
+    "install-mcp",
+    "skill show",
+    "skill install",
+    "schema",
+})
+
+PROJECTION_FIELDS: dict[str, list[str]] = {
+    "summary": ["hub", "hub.name", "hub.model", "hub.serial", "hub.online", "hub.version", "stats", "categories", "rooms", "extensions"],
+    "rooms": ["id", "name", "sensors"],
+    "devices": ["accessory_id", "name", "room_id", "services"],
+    "scenarios": ["index", "name", "active", "rooms"],
+    "logs": ["time", "level", "path", "message"],
+    "extensions": ["id", "name", "type", "bundleType", "state", "enabled", "online", "childCount"],
+    "diag": ["status", "hub", "counts", "issues"],
+}
+
+AUTH_ERROR_MARKERS = ("auth", "token", "unauthorized", "forbidden", "invalid password", "login")
+
+
+class CliError(Exception):
+    """Structured CLI error mapped to an explicit exit code."""
+
+    def __init__(self, code: str, exit_code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+        self.message = message
+
+
+def _get_package_version() -> str:
+    try:
+        return importlib.metadata.version("spruthubctl")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0"
+
+
+def _resolve_json_mode(args: argparse.Namespace) -> bool:
+    if getattr(args, "text", False):
+        return False
+    if getattr(args, "json", False):
+        return True
+    return not sys.stdout.isatty()
+
+
+def _parse_fields(raw_fields: str | None) -> list[str] | None:
+    if raw_fields is None:
+        return None
+    if not raw_fields.strip():
+        raise CliError("validation_error", 2, "--fields must not be empty.")
+    paths: list[str] = []
+    for part in raw_fields.split(","):
+        path = part.strip()
+        if not path:
+            raise CliError("validation_error", 2, "--fields contains an empty field path.")
+        segments = path.split(".")
+        for seg in segments:
+            if not seg or seg in FORBIDDEN_FIELD_SEGMENTS:
+                raise CliError("validation_error", 2, f"Invalid or forbidden field segment: '{seg}'.")
+        paths.append(path)
+    return paths
+
+
+def _project_dict(obj: dict[str, Any], paths: list[str]) -> dict[str, Any]:
+    # Parent-winner: drop paths whose strict ancestor prefix is already selected.
+    sorted_paths = sorted(set(paths), key=lambda p: (len(p.split(".")), p))
+    effective: list[str] = []
+    effective_set: set[str] = set()
+    for path in sorted_paths:
+        parts = path.split(".")
+        if any(".".join(parts[:i]) in effective_set for i in range(1, len(parts))):
+            continue
+        effective.append(path)
+        effective_set.add(path)
+
+    result: dict[str, Any] = {}
+    for path in effective:
+        parts = path.split(".")
+        src: Any = obj
+        found = True
+        for seg in parts:
+            if isinstance(src, dict) and seg in src:
+                src = src[seg]
+            else:
+                found = False
+                break
+        if not found:
+            continue
+        dst = result
+        for seg in parts[:-1]:
+            if seg not in dst or not isinstance(dst[seg], dict):
+                dst[seg] = {}
+            dst = dst[seg]
+        dst[parts[-1]] = src
+    return result
+
+
+def _project_value(data: Any, paths: list[str] | None) -> Any:
+    if not paths:
+        return data
+    if isinstance(data, list):
+        return [_project_dict(item, paths) if isinstance(item, dict) else item for item in data]
+    if isinstance(data, dict):
+        return _project_dict(data, paths)
+    return data
+
+
+def _emit_json(data: Any, args: argparse.Namespace) -> None:
+    paths = _parse_fields(getattr(args, "fields", None))
+    projected = _project_value(data, paths)
+    print(json.dumps(projected, indent=2, ensure_ascii=False))
+
+
+def _emit_error(code: str, exit_code: int, message: str, json_mode: bool) -> None:
+    if json_mode:
+        print(
+            json.dumps(
+                {"error": {"code": code, "exit_code": exit_code, "message": message}},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+
+
+def classify_error(exc: BaseException, mutates: bool = False) -> tuple[str, int, str]:
+    """Map an exception to (symbolic_code, exit_code, message)."""
+    if isinstance(exc, CliError):
+        return exc.code, exc.exit_code, exc.message
+    if isinstance(exc, KeyboardInterrupt):
+        return "cancelled", 130, "Operation cancelled by user."
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        if mutates:
+            return "outcome_unknown", 14, "Mutation timed out; outcome is unknown. Do not blindly retry."
+        return "timeout", 9, f"Request timed out: {exc or f'{int(DEFAULT_TIMEOUT)}s'}"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_response", 13, f"Invalid JSON response: {exc}"
+    if isinstance(exc, OSError):
+        if mutates:
+            return "outcome_unknown", 14, f"Network error during mutation; outcome is unknown: {exc}"
+        return "network_error", 10, f"Network error: {exc}"
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        low = msg.lower()
+        if "connection lost" in low or "connection closed" in low or "not connected" in low:
+            if mutates:
+                return "outcome_unknown", 14, f"Connection lost during mutation; outcome is unknown: {msg}"
+            return "network_error", 10, msg
+        if any(m in low for m in AUTH_ERROR_MARKERS):
+            return "authentication_error", 4, msg
+        return "provider_error", 11, msg
+    return "generic_failure", 1, str(exc) or exc.__class__.__name__
+
+
+def _get_command_key(args: argparse.Namespace) -> str:
+    cmd = getattr(args, "command", "") or ""
+    if cmd == "doctor":
+        return "diag"
+    for attr in ("scenario_action", "room_action", "catalog_action", "skill_action"):
+        sub = getattr(args, attr, None)
+        if sub:
+            return f"{cmd} {sub}"
+    return cmd
 
 
 def _vis_len(s: Any) -> int:
@@ -46,15 +231,17 @@ def _extract_val(val_dict: Any) -> Any:
 
 
 def get_client() -> SprutHubClient:
-    config = load_config()
+    try:
+        config = load_config()
+    except json.JSONDecodeError as e:
+        raise CliError("configuration_error", 3, f"Invalid config.json: {e}") from e
     token = config.get("token")
     if not token:
-        print(
-            "Error: SprutHub token (local password) not found.\n"
-            "Set SPRUTHUB_TOKEN environment variable or save in ~/.config/spruthub/config.json",
-            file=sys.stderr,
+        raise CliError(
+            "configuration_error",
+            3,
+            "SprutHub token (local password) not found. Set SPRUTHUBCTL_TOKEN / SPRUTHUB_TOKEN or save in ~/.config/spruthubctl/config.json",
         )
-        sys.exit(1)
 
     return SprutHubClient(
         ws_url=config.get("ws_url", "ws://127.0.0.1/spruthub"),
@@ -67,8 +254,8 @@ async def cmd_info(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         info = await client.get_hub_info()
-        if args.json:
-            print(json.dumps(info, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(info, args)
             return
 
         print(f"Hub: {info.get('name')} (Model: {info.get('model')})")
@@ -201,7 +388,7 @@ async def cmd_summary(args: argparse.Namespace) -> None:
             else:
                 unassigned.append(a)
 
-        if args.json:
+        if _resolve_json_mode(args):
             out = {
                 "hub": {
                     "name": hub_info.get("name"),
@@ -239,7 +426,7 @@ async def cmd_summary(args: argparse.Namespace) -> None:
                 ],
                 "extensions": extensions,
             }
-            print(json.dumps(out, indent=2, ensure_ascii=False))
+            _emit_json(out, args)
             return
 
         print("==========================================================================================")
@@ -318,8 +505,8 @@ async def cmd_rooms(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         rooms = await client.list_rooms()
-        if args.json:
-            print(json.dumps(rooms, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(rooms, args)
             return
 
         print(f"Rooms ({len(rooms)}):")
@@ -384,8 +571,8 @@ async def cmd_devices(args: argparse.Namespace) -> None:
                     "services": services_summary,
                 })
 
-        if args.json:
-            print(json.dumps(results, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(results, args)
             return
 
         print(f"Controllable Devices ({len(results)}):")
@@ -404,7 +591,7 @@ async def cmd_device(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         acc = await client.get_accessory(args.accessory_id)
-        print(json.dumps(acc, indent=2, ensure_ascii=False))
+        _emit_json(acc, args)
     finally:
         await client.close()
 
@@ -430,8 +617,7 @@ async def cmd_switch(args: argparse.Namespace) -> None:
                     break
 
         if target_sid is None or target_cid is None:
-            print(f"Error: Controllable switch not found on accessory {args.accessory_id}", file=sys.stderr)
-            sys.exit(1)
+            raise CliError("not_found", 6, f"Controllable switch not found on accessory {args.accessory_id}")
 
         is_on = args.state.lower() in ("on", "true", "1")
         await client.update_characteristic(
@@ -440,6 +626,19 @@ async def cmd_switch(args: argparse.Namespace) -> None:
             c_id=target_cid,
             value=is_on,
         )
+        if _resolve_json_mode(args):
+            _emit_json(
+                {
+                    "ok": True,
+                    "action": "switch",
+                    "accessory_id": args.accessory_id,
+                    "service_id": target_sid,
+                    "characteristic_id": target_cid,
+                    "value": is_on,
+                },
+                args,
+            )
+            return
         status_text = "ON" if is_on else "OFF"
         print(f"Success: Accessory {args.accessory_id} set to {status_text}")
     finally:
@@ -468,6 +667,19 @@ async def cmd_set(args: argparse.Namespace) -> None:
             c_id=args.characteristic_id,
             value=val,
         )
+        if _resolve_json_mode(args):
+            _emit_json(
+                {
+                    "ok": True,
+                    "action": "set",
+                    "accessory_id": args.accessory_id,
+                    "service_id": args.service_id,
+                    "characteristic_id": args.characteristic_id,
+                    "value": val,
+                },
+                args,
+            )
+            return
         print(f"Success: Accessory {args.accessory_id} [{args.service_id}.{args.characteristic_id}] = {val}")
     finally:
         await client.close()
@@ -543,22 +755,24 @@ async def cmd_history(args: argparse.Namespace) -> None:
                         target_sid = exact[0]["sId"]
                         target_cid = exact[0]["cId"]
                     else:
-                        print(f"Ambiguous characteristic '{args.characteristic}'. Matches:", file=sys.stderr)
-                        for m in matches:
-                            print(
-                                f"  - {m['sName']} / {m['cName']} (sId={m['sId']}, cId={m['cId']})",
-                                file=sys.stderr,
-                            )
-                        sys.exit(1)
+                        matches_desc = ", ".join(
+                            f"{m['sName']}/{m['cName']} (sId={m['sId']}, cId={m['cId']})" for m in matches
+                        )
+                        raise CliError("validation_error", 2, f"Ambiguous characteristic '{args.characteristic}'. Matches: {matches_desc}")
                 else:
-                    print(f"Error: Characteristic '{args.characteristic}' not found on accessory {a_id}.", file=sys.stderr)
-                    sys.exit(1)
+                    raise CliError("not_found", 6, f"Characteristic '{args.characteristic}' not found on accessory {a_id}.")
         else:
             if len(telemetry_chars) == 1:
                 target_sid = telemetry_chars[0]["sId"]
                 target_cid = telemetry_chars[0]["cId"]
             else:
                 acc_name = acc.get("name") or "Accessory"
+                if _resolve_json_mode(args):
+                    _emit_json(
+                        {"accessory_id": a_id, "name": acc_name, "characteristics": telemetry_chars},
+                        args,
+                    )
+                    return
                 print(f"Accessory {a_id} ({acc_name}) has {len(telemetry_chars)} measurable characteristics:")
                 for tc in telemetry_chars:
                     curr_val = f" = {tc['current']}" if tc["current"] is not None else ""
@@ -606,7 +820,7 @@ async def cmd_history(args: argparse.Namespace) -> None:
                 "delta": max(num_values) - min(num_values),
             }
 
-        if args.json:
+        if _resolve_json_mode(args):
             out = {
                 "accessory_id": a_id,
                 "service_id": target_sid,
@@ -616,7 +830,7 @@ async def cmd_history(args: argparse.Namespace) -> None:
                 "records_count": len(records),
                 "history": records,
             }
-            print(json.dumps(out, indent=2, ensure_ascii=False))
+            _emit_json(out, args)
             return
 
         from datetime import datetime
@@ -668,8 +882,8 @@ async def cmd_scenarios(args: argparse.Namespace) -> None:
             q = args.search.lower()
             scenarios = [s for s in scenarios if q in (s.get("name") or "").lower()]
 
-        if args.json:
-            print(json.dumps(scenarios, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(scenarios, args)
             return
 
         print(f"Scenarios ({len(scenarios)}):")
@@ -708,15 +922,23 @@ async def cmd_scenario_run(args: argparse.Namespace) -> None:
                 target_index = matches[0].get("index")
                 target_name = matches[0].get("name")
             elif len(matches) > 1:
-                print(f"Ambiguous scenario name '{query}'. Matches:", file=sys.stderr)
-                for m in matches:
-                    print(f"  [{m.get('index')}] {m.get('name')}", file=sys.stderr)
-                sys.exit(1)
+                matches_desc = ", ".join(f"[{m.get('index')}] {m.get('name')}" for m in matches)
+                raise CliError("validation_error", 2, f"Ambiguous scenario name '{query}'. Matches: {matches_desc}")
             else:
-                print(f"Error: Scenario '{query}' not found.", file=sys.stderr)
-                sys.exit(1)
+                raise CliError("not_found", 6, f"Scenario '{query}' not found.")
 
         await client.run_scenario(target_index)
+        if _resolve_json_mode(args):
+            _emit_json(
+                {
+                    "ok": True,
+                    "action": "scenario run",
+                    "scenario_index": target_index,
+                    "name": target_name,
+                },
+                args,
+            )
+            return
         print(f"Success: Scenario '{target_name}' [index {target_index}] executed.")
     finally:
         await client.close()
@@ -739,8 +961,8 @@ async def cmd_logs(args: argparse.Namespace) -> None:
                 if q in (l.get("message") or "").lower() or q in (l.get("path") or "").lower()
             ]
 
-        if args.json:
-            print(json.dumps(logs, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(logs, args)
             return
 
         print(f"SprutHub Logs ({len(logs)}):")
@@ -763,8 +985,8 @@ async def cmd_extensions(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         exts = await client.list_extensions()
-        if args.json:
-            print(json.dumps(exts, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(exts, args)
             return
 
         print(f"Extensions / Protocols ({len(exts)}):")
@@ -781,6 +1003,8 @@ async def cmd_extensions(args: argparse.Namespace) -> None:
 
 async def cmd_restart(args: argparse.Namespace) -> None:
     if not args.yes:
+        if not sys.stdin.isatty():
+            raise CliError("confirmation_required", 7, "Restart requires explicit confirmation. Re-run with --yes.")
         confirm = input("Are you sure you want to restart SprutHub? [y/N]: ").strip().lower()
         if confirm not in ("y", "yes"):
             print("Restart aborted.")
@@ -789,6 +1013,9 @@ async def cmd_restart(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         await client.restart_hub()
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "action": "restart"}, args)
+            return
         print("Success: Restart signal sent to SprutHub controller.")
     finally:
         await client.close()
@@ -797,13 +1024,15 @@ async def cmd_restart(args: argparse.Namespace) -> None:
 async def cmd_room_create(args: argparse.Namespace) -> None:
     name = args.name.strip()
     if not name:
-        print("Error: Room name cannot be empty.", file=sys.stderr)
-        sys.exit(1)
+        raise CliError("validation_error", 2, "Room name cannot be empty.")
 
     client = get_client()
     try:
         res = await client.create_room(name)
         new_id = res.get("id")
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "action": "room create", "room_id": new_id, "name": name}, args)
+            return
         print(f"Success: Room '{name}' created with ID {new_id}.")
     finally:
         await client.close()
@@ -813,8 +1042,7 @@ async def cmd_room_rename(args: argparse.Namespace) -> None:
     target = str(args.room).strip()
     new_name = args.new_name.strip()
     if not new_name:
-        print("Error: New room name cannot be empty.", file=sys.stderr)
-        sys.exit(1)
+        raise CliError("validation_error", 2, "New room name cannot be empty.")
 
     client = get_client()
     try:
@@ -837,10 +1065,12 @@ async def cmd_room_rename(args: argparse.Namespace) -> None:
                     break
 
         if room_id is None:
-            print(f"Error: Room '{target}' not found.", file=sys.stderr)
-            sys.exit(1)
+            raise CliError("not_found", 6, f"Room '{target}' not found.")
 
         await client.update_room(room_id=room_id, name=new_name)
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "action": "room rename", "room_id": room_id, "name": new_name}, args)
+            return
         print(f"Success: Room ID {room_id} ('{current_name}') renamed to '{new_name}'.")
     finally:
         await client.close()
@@ -869,10 +1099,11 @@ async def cmd_room_delete(args: argparse.Namespace) -> None:
                     break
 
         if room_id is None:
-            print(f"Error: Room '{target}' not found.", file=sys.stderr)
-            sys.exit(1)
+            raise CliError("not_found", 6, f"Room '{target}' not found.")
 
         if not args.yes:
+            if not sys.stdin.isatty():
+                raise CliError("confirmation_required", 7, f"Deleting room '{room_name}' (ID {room_id}) requires confirmation. Re-run with --yes.")
             confirm = (
                 input(f"Are you sure you want to delete room '{room_name}' (ID {room_id})? [y/N]: ")
                 .strip()
@@ -883,6 +1114,9 @@ async def cmd_room_delete(args: argparse.Namespace) -> None:
                 return
 
         await client.delete_room(room_id)
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "action": "room delete", "room_id": room_id, "name": room_name}, args)
+            return
         print(f"Success: Room '{room_name}' (ID {room_id}) deleted.")
     finally:
         await client.close()
@@ -892,8 +1126,8 @@ async def cmd_catalog_list(args: argparse.Namespace) -> None:
     client = get_client()
     try:
         cats = await client.list_catalog(search=args.search, limit=args.limit or 50)
-        if args.json:
-            print(json.dumps(cats, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(cats, args)
             return
 
         print(f"Catalog Templates ({len(cats)}):")
@@ -930,16 +1164,15 @@ async def cmd_catalog_get(args: argparse.Namespace) -> None:
                 matched = cats[0]
 
             if not matched:
-                print(f"Error: Catalog template '{file_path}' not found.", file=sys.stderr)
-                sys.exit(1)
+                raise CliError("not_found", 6, f"Catalog template '{file_path}' not found.")
 
             store = matched.get("store", "MAIN")
             controller = matched.get("controller", "zigbee")
             file_path = matched.get("file")
 
         cat_details = await client.get_catalog(store=store, controller=controller, file=file_path)
-        if args.json:
-            print(json.dumps(cat_details, indent=2, ensure_ascii=False))
+        if _resolve_json_mode(args):
+            _emit_json(cat_details, args)
             return
 
         tmpl = cat_details.get("template")
@@ -955,103 +1188,359 @@ async def cmd_catalog_get(args: argparse.Namespace) -> None:
         await client.close()
 
 
-SKILL_MARKDOWN = """---
-name: spruthub
-description: Control and monitor SprutHub smart home (lights, switches, rooms, sensors, temperature, history, scenarios, logs, catalog) on-demand via lightweight CLI without background daemon overhead.
----
+SKILL_FILE = BASE_DIR / "skills" / "spruttool" / "SKILL.md"
 
-# SprutHub Smart Home Skill (SprutHubCTL)
 
-Use this skill whenever the user asks to inspect, monitor, or control devices in their **SprutHub** smart home (e.g. "включи свет в спальне", "какая температура в кабинете", "история разницы напряжений за неделю", "запусти сценарий вечер", "создай комнату", "покажи логи").
+def _load_skill_markdown() -> tuple[str, str]:
+    if not SKILL_FILE.exists():
+        raise CliError("configuration_error", 3, f"Skill file not found: {SKILL_FILE}")
+    version = _get_package_version()
+    content = SKILL_FILE.read_text(encoding="utf-8").replace("__VERSION__", version)
+    return version, content
 
-## Execution Mode
 
-Always execute commands via `uvx` (or local `spruthubctl` / `sprut`) using `spruthubctl`. This executes on-demand in ~80 ms without keeping any background daemon or eating RAM.
+def install_skill() -> list[str]:
+    _, content = _load_skill_markdown()
+    home = Path.home()
+    candidates = [
+        ("Antigravity", home / ".gemini" / "config" / "skills", True),
+        ("Claude Code", home / ".claude" / "skills", (home / ".claude").exists()),
+        ("Agents", home / ".agents" / "skills", (home / ".agents").exists()),
+    ]
+    installed: list[str] = []
+    for label, skills_root, should_install in candidates:
+        if not should_install:
+            continue
+        legacy_skill = skills_root / "spruthub" / "SKILL.md"
+        if legacy_skill.exists():
+            print(f"Warning: Legacy skill found at {legacy_skill}. Please remove it manually.", file=sys.stderr)
+        target_dir = skills_root / "spruttool"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_file = target_dir / "SKILL.md"
+        target_file.write_text(content, encoding="utf-8")
+        installed.append(f"{label} ({target_file})")
+    return installed
 
-### Command Format
 
-```bash
-uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl <command> [args]
-```
+def _maybe_emit_skill_hint() -> None:
+    if os.environ.get("AI_AGENT") != "1":
+        return
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    ts_file = Path(xdg_home) / "spruthubctl" / ".skill-hint-ts"
+    now = time.time()
+    try:
+        if ts_file.exists() and (now - float(ts_file.read_text(encoding="utf-8").strip())) < 86400:
+            return
+        ts_file.parent.mkdir(parents=True, exist_ok=True)
+        ts_file.write_text(str(int(now)), encoding="utf-8")
+    except Exception:
+        pass
+    print("Hint: Run `spruttool skill show` or `spruttool schema --json` for exact protocol.", file=sys.stderr)
 
-## Quick Reference
 
-### 1. Hub Status & Rooms
-* **Comprehensive summary dashboard:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl summary`
-* **Hub info:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl info`
-* **List all rooms (with sensor readings):**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl rooms`
-* **Create room:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room create <name>`
-* **Rename room:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room rename <id_or_name> <new_name>`
-* **Delete room:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl room delete <id_or_name> --yes`
+async def cmd_skill_show(args: argparse.Namespace) -> None:
+    version, content = _load_skill_markdown()
+    if _resolve_json_mode(args):
+        _emit_json({"name": "spruttool", "version": version, "content": content}, args)
+        return
+    print(content, end="" if content.endswith("\n") else "\n")
 
-### 2. Finding & Inspecting Devices
-* **List controllable devices in a specific room:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl devices --room <room_id>`
-* **Search devices by name:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl devices --search "свет"`
-* **Inspect full device characteristics:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl device <accessory_id>`
 
-### 3. Historical Telemetry & Sensors
-* **List available characteristics for device:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id>`
-* **Get history for last 7 days:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id> <name_or_cId> --days 7`
-* **Get history for last 24 hours:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl history <accessory_id> <name_or_cId> --hours 24`
+async def cmd_skill_install(args: argparse.Namespace) -> None:
+    installed = install_skill()
+    if _resolve_json_mode(args):
+        _emit_json({"ok": True, "action": "skill install", "installed": installed}, args)
+        return
+    for target in installed:
+        print(f"✓ Installed Skill for {target}")
 
-### 4. Scenarios & Automations
-* **List scenarios:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl scenarios`
-* **Run scenario:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl scenario run <name_or_index>`
 
-### 5. Diagnostics, Logs & Extensions
-* **View recent logs:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl logs --count 50`
-* **Filter logs by error or keyword:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl logs --level ERROR --search "zigbee"`
-* **List extensions and protocols:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl extensions`
-* **Restart hub controller:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl restart --yes`
+def _group_diag_issues(raw_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for item in raw_issues:
+        key = (item["code"], item["component"], item["severity"], item["actionable_fix"])
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "code": item["code"],
+                "component": item["component"],
+                "severity": item["severity"],
+                "count": 0,
+                "targets": [],
+                "cause": item["cause"],
+                "actionable_fix": item["actionable_fix"],
+            }
+            grouped[key] = entry
+        entry["count"] += 1
+        target = item.get("target")
+        if target and len(entry["targets"]) < 5:
+            entry["targets"].append(target)
 
-### 6. Templates & Device Catalog
-* **Search catalog templates:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl catalog list --search "Aubess"`
-* **Inspect device template:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl catalog get <model_or_file>`
+    out: list[dict[str, Any]] = []
+    for entry in grouped.values():
+        entry["targets_truncated"] = max(0, entry["count"] - len(entry["targets"]))
+        out.append(entry)
+    return out
 
-### 7. Controlling Switches, Lights & Outlets
-* **Turn ON:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl switch <accessory_id> on`
-* **Turn OFF:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl switch <accessory_id> off`
 
-### 8. Setting Characteristics (Brightness, Target Temp, Modes)
-* **Set specific value:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl set <accessory_id> <service_id> <characteristic_id> <value>`
+async def cmd_diag(args: argparse.Namespace) -> None:
+    client = get_client()
+    json_mode = _resolve_json_mode(args)
+    quiet = bool(getattr(args, "quiet", False))
+    log_count = int(getattr(args, "log_count", 50) or 50)
+    log_window_min = int(getattr(args, "log_window_minutes", 60) or 60)
+    raw_issues: list[dict[str, Any]] = []
 
-### 9. Setup & Installation
-* **Install or update credentials & skills:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install --host <host> --token <token>`
-* **Register MCP in Claude Desktop / Cursor:**
-  `uvx --from git+https://github.com/pikerr/spruthub-tool spruthubctl install-mcp --host <host> --token <token>`
+    try:
+        hub_info = await client.get_hub_info()
+        ver_cur = hub_info.get("version", {}).get("current", {}) if isinstance(hub_info.get("version"), dict) else {}
+        hub_online = hub_info.get("online") if isinstance(hub_info, dict) else None
+        hub_summary = {
+            "name": hub_info.get("name") if isinstance(hub_info, dict) else None,
+            "model": hub_info.get("model") if isinstance(hub_info, dict) else None,
+            "serial": hub_info.get("serial") if isinstance(hub_info, dict) else None,
+            "online": hub_online,
+            "version": ver_cur.get("version") or (hub_info.get("version") if isinstance(hub_info.get("version"), str) else None),
+        }
 
-## Guidelines for the Agent
-1. If the user asks about a room (e.g., "что включено в кабинете?"), run `spruthubctl rooms` to get the `room_id`, then `spruthubctl devices --room <id>` to see the exact state.
-2. If turning a switch on/off, use `spruthubctl switch <id> on/off`. It automatically detects the correct Switch/Lightbulb/Outlet service without needing `sId` or `cId`.
-3. If the user asks to install or configure SprutHub, run `spruthubctl install --host <host> --token <token>`. If host or token are missing, ask the user for them.
-4. Never delete user rooms or devices without explicit confirmation.
-5. Provide a clear, concise confirmation to the user in Russian.
-6. Strictly adhere to the **Session-First Refresh Policy**: the very first invocation in a conversation uses `--refresh`, while all subsequent commands in the same conversation omit `--refresh` for sub-100ms instant execution.
-"""
+        if not hub_info or hub_online is False:
+            raw_issues.append({
+                "code": "HUB_OFFLINE",
+                "component": "hub",
+                "severity": "crit",
+                "target": hub_summary.get("name") or hub_summary.get("serial") or "hub",
+                "cause": "Hub reported offline or empty hub.list response.",
+                "actionable_fix": "Check power/network connectivity of the SprutHub controller.",
+            })
+
+        ext_res, acc_res, log_res = await asyncio.gather(
+            client.list_extensions(),
+            client.list_accessories(),
+            client.get_logs(count=log_count),
+            return_exceptions=True,
+        )
+
+        extensions_degraded: int | None = None
+        if isinstance(ext_res, list):
+            extensions_degraded = 0
+            for e in ext_res:
+                if not e.get("enabled", True):
+                    continue
+                if e.get("state") != "LOADED" or e.get("online") is False:
+                    extensions_degraded += 1
+                    btype = e.get("bundleType") or "OTHER"
+                    sev = "crit" if btype == "CONTROLLER" else "warn"
+                    raw_issues.append({
+                        "code": "EXTENSION_DEGRADED",
+                        "component": f"extension:{btype.lower()}",
+                        "severity": sev,
+                        "target": e.get("name") or str(e.get("id")),
+                        "cause": f"Extension state={e.get('state')}, online={e.get('online')}.",
+                        "actionable_fix": "Inspect extension status or restart the affected controller/bridge.",
+                    })
+
+        accessories_total: int | None = None
+        accessories_online: int | None = None
+        accessories_offline: int | None = None
+        if isinstance(acc_res, list):
+            accessories_total = len(acc_res)
+            accessories_offline = sum(1 for a in acc_res if a.get("online") is False)
+            accessories_online = accessories_total - accessories_offline
+            if accessories_offline > 0:
+                sev = "crit" if (accessories_total > 0 and accessories_offline == accessories_total) else "warn"
+                for a in acc_res:
+                    if a.get("online") is False:
+                        raw_issues.append({
+                            "code": "ACCESSORY_OFFLINE",
+                            "component": "accessory",
+                            "severity": sev,
+                            "target": f"{a.get('name') or 'Accessory'} (#{a.get('id')})",
+                            "cause": "Accessory reported online=false.",
+                            "actionable_fix": "Check device power, battery, or Zigbee/BLE range.",
+                        })
+
+        recent_errors: int | None = None
+        if isinstance(log_res, list):
+            recent_errors = 0
+            now_ms = time.time() * 1000.0
+            window_ms = log_window_min * 60 * 1000.0
+            for entry in log_res:
+                lvl = (entry.get("level") or "").upper()
+                ts = entry.get("time") or 0
+                if "ERROR" in lvl and ts > 0 and (now_ms - ts) <= window_ms:
+                    recent_errors += 1
+                    path = entry.get("path") or "unknown"
+                    raw_issues.append({
+                        "code": "LOG_ERROR",
+                        "component": path,
+                        "severity": "warn",
+                        "target": (entry.get("message") or "").strip()[:80] or path,
+                        "cause": f"Recent ERROR log in {path} within last {log_window_min}m.",
+                        "actionable_fix": f"Inspect logs with `spruttool logs --level ERROR --search \"{path}\"`.",
+                    })
+
+        issues = _group_diag_issues(raw_issues)
+        if any(i["severity"] == "crit" for i in issues):
+            status, exit_code = "crit", 12
+        elif any(i["severity"] == "warn" for i in issues):
+            status, exit_code = "warn", 1
+        else:
+            status, exit_code = "ok", 0
+
+        if status == "ok" and quiet:
+            if exit_code != 0:
+                sys.exit(exit_code)
+            return
+
+        payload = {
+            "status": status,
+            "hub": hub_summary,
+            "counts": {
+                "accessories_total": accessories_total,
+                "accessories_online": accessories_online,
+                "accessories_offline": accessories_offline,
+                "extensions_degraded": extensions_degraded,
+                "recent_errors": recent_errors,
+            },
+            "issues": issues,
+        }
+
+        if json_mode:
+            _emit_json(payload, args)
+        else:
+            if not quiet:
+                def _fmt(v: Any) -> str:
+                    return "N/A" if v is None else str(v)
+
+                print(f"Diag Status: {status.upper()}")
+                print(
+                    f"Hub: {_fmt(hub_summary['name'])} | Model: {_fmt(hub_summary['model'])} | "
+                    f"Serial: {_fmt(hub_summary['serial'])} | Version: {_fmt(hub_summary['version'])} | "
+                    f"Online: {_fmt(hub_summary['online'])}"
+                )
+                print(
+                    f"Counts: accessories={_fmt(accessories_total)} (online={_fmt(accessories_online)}, "
+                    f"offline={_fmt(accessories_offline)}), extensions_degraded={_fmt(extensions_degraded)}, "
+                    f"recent_errors={_fmt(recent_errors)}"
+                )
+            for iss in issues:
+                extra = f" ... and {iss['targets_truncated']} more ({iss['count']})" if iss["targets_truncated"] else ""
+                targets_str = ", ".join(iss["targets"]) + extra
+                print(f"[{iss['severity'].upper()}] {iss['code']} ({iss['component']}): {targets_str}")
+                print(f"  Fix: {iss['actionable_fix']}")
+
+        if exit_code != 0:
+            sys.exit(exit_code)
+    finally:
+        await client.close()
+
+
+def _action_type_name(action: argparse.Action) -> str | None:
+    if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        return "bool"
+    t = action.type
+    if t is int:
+        return "int"
+    if t is float:
+        return "float"
+    if t is str or (t is None and action.nargs != 0):
+        return "str"
+    return None
+
+
+def _serialize_action(action: argparse.Action) -> dict[str, Any]:
+    flags = list(action.option_strings)
+    takes_value = action.nargs != 0 and not isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction))
+    default = None if action.default is argparse.SUPPRESS else action.default
+    return {
+        "flags": flags,
+        "name": action.dest,
+        "takesValue": takes_value,
+        "mandatory": bool(getattr(action, "required", False)) if flags else action.nargs not in ("?", "*"),
+        "type": _action_type_name(action),
+        "choices": list(action.choices) if action.choices else None,
+        "default": default,
+        "help": action.help,
+    }
+
+
+def _extract_subparser_schema(
+    name: str,
+    subparser: argparse.ArgumentParser,
+    aliases: list[str],
+    prefix: str = "",
+    global_flags: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    full_key = f"{prefix} {name}".strip()
+    arguments: list[dict[str, Any]] = []
+    options: list[dict[str, Any]] = []
+    subcommands: list[dict[str, Any]] = []
+
+    for action in subparser._actions:
+        if isinstance(action, argparse._HelpAction):
+            continue
+        if isinstance(action, argparse._SubParsersAction):
+            seen: dict[int, list[str]] = {}
+            for sub_name, sp in action.choices.items():
+                seen.setdefault(id(sp), []).append(sub_name)
+            for names in seen.values():
+                primary = names[0]
+                sub_aliases = names[1:]
+                subcommands.append(
+                    _extract_subparser_schema(primary, action.choices[primary], sub_aliases, full_key, global_flags)
+                )
+            continue
+        if action.option_strings:
+            if any(f in global_flags for f in action.option_strings):
+                continue
+            options.append(_serialize_action(action))
+        else:
+            arguments.append(_serialize_action(action))
+
+    entry: dict[str, Any] = {
+        "name": name,
+        "aliases": aliases,
+        "description": subparser.description or "",
+        "mutates": full_key in MUTATING_COMMANDS,
+        "local": full_key in LOCAL_COMMANDS,
+        "arguments": arguments,
+        "options": options,
+        "subcommands": subcommands,
+    }
+    if full_key in PROJECTION_FIELDS:
+        entry["projection_fields"] = PROJECTION_FIELDS[full_key]
+    return entry
+
+
+def build_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
+    global_options: list[dict[str, Any]] = []
+    global_flags: set[str] = set()
+    commands: list[dict[str, Any]] = []
+
+    for action in parser._actions:
+        if isinstance(action, argparse._HelpAction) or isinstance(action, argparse._SubParsersAction):
+            continue
+        if action.option_strings:
+            global_options.append(_serialize_action(action))
+            global_flags.update(action.option_strings)
+
+    gf = frozenset(global_flags)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            seen: dict[int, list[str]] = {}
+            for cmd_name, sp in action.choices.items():
+                seen.setdefault(id(sp), []).append(cmd_name)
+            for names in seen.values():
+                primary = names[0]
+                aliases = names[1:]
+                commands.append(_extract_subparser_schema(primary, action.choices[primary], aliases, "", gf))
+
+    return {
+        "name": "spruttool",
+        "version": _get_package_version(),
+        "global_options": global_options,
+        "commands": commands,
+    }
 
 
 async def cmd_install(args: argparse.Namespace) -> None:
@@ -1093,13 +1582,12 @@ async def cmd_install(args: argparse.Namespace) -> None:
             missing.append("--host <IP>")
         if not token:
             missing.append("--token <TOKEN>")
-        print(
-            f"Error: Missing required connection parameters: {', '.join(missing)}.\n"
-            f"Usage: spruthubctl install --host 192.168.1.100 --token YOUR_TOKEN [--mcp]\n"
-            f"Or run interactively in an interactive terminal.",
-            file=sys.stderr,
+        raise CliError(
+            "validation_error",
+            2,
+            f"Missing required connection parameters: {', '.join(missing)}. "
+            "Usage: spruttool install --host 192.168.1.100 --token YOUR_TOKEN [--mcp]",
         )
-        sys.exit(1)
 
     # Save XDG config (preferred ~/.config/spruthubctl/config.json with legacy fallback)
     if os.name == "nt":
@@ -1124,28 +1612,15 @@ async def cmd_install(args: argparse.Namespace) -> None:
     # Backward compatibility: also sync to legacy ~/.config/spruthub/config.json if directory exists
     if legacy_dir.exists():
         try:
-            with open(legacy_dir / "config.json", "w", encoding="utf-8") as f:
+            legacy_file = legacy_dir / "config.json"
+            with open(legacy_file, "w", encoding="utf-8") as f:
                 json.dump({"host": host, "token": token}, f, indent=2)
+            legacy_file.chmod(0o600)
         except Exception:
             pass
 
     # Detect and install skill to known agent directories
-    installed_targets = []
-
-    # Antigravity (~/.gemini/config/skills/spruthub/SKILL.md)
-    gemini_skills = Path.home() / ".gemini" / "config" / "skills" / "spruthub"
-    gemini_skills.mkdir(parents=True, exist_ok=True)
-    (gemini_skills / "SKILL.md").write_text(SKILL_MARKDOWN, encoding="utf-8")
-    installed_targets.append("Antigravity (~/.gemini/config/skills/spruthub/SKILL.md)")
-
-    # Claude Code (~/.claude/skills/spruthub/SKILL.md) if ~/.claude exists
-    claude_dir = Path.home() / ".claude"
-    if claude_dir.exists():
-        claude_skills = claude_dir / "skills" / "spruthub"
-        claude_skills.mkdir(parents=True, exist_ok=True)
-        (claude_skills / "SKILL.md").write_text(SKILL_MARKDOWN, encoding="utf-8")
-        installed_targets.append("Claude Code (~/.claude/skills/spruthub/SKILL.md)")
-
+    installed_targets = install_skill()
     for target in installed_targets:
         print(f"✓ Installed Skill for {target}")
 
@@ -1282,13 +1757,12 @@ async def cmd_install_mcp(args: argparse.Namespace) -> None:
             missing.append("--host <IP>")
         if not token:
             missing.append("--token <TOKEN>")
-        print(
-            f"Error: Missing required connection parameters: {', '.join(missing)}.\n"
-            f"Usage: spruthubctl install-mcp --host 192.168.1.100 --token YOUR_TOKEN [--client claude|cursor|all]\n"
-            f"Or run interactively in an interactive terminal.",
-            file=sys.stderr,
+        raise CliError(
+            "validation_error",
+            2,
+            f"Missing required connection parameters: {', '.join(missing)}. "
+            "Usage: spruttool install-mcp --host 192.168.1.100 --token YOUR_TOKEN [--client claude|cursor|all]",
         )
-        sys.exit(1)
 
     claude_cfg = get_claude_desktop_config_path()
     cursor_cfg = get_cursor_mcp_config_path()
@@ -1305,61 +1779,106 @@ async def cmd_install_mcp(args: argparse.Namespace) -> None:
     print("\nMCP configuration updated successfully! Please restart your MCP client (Claude Desktop / Cursor).")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="spruthubctl",
-        description="SprutHub Smart Home CLI (SprutHubCTL)",
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """Emit structured JSON errors on stderr when JSON mode is active or stdout is not a TTY."""
+
+    def error(self, message: str) -> None:
+        if "--json" in sys.argv[1:] or ("--text" not in sys.argv[1:] and not sys.stdout.isatty()):
+            _emit_error("validation_error", 2, message, True)
+            sys.exit(2)
+        super().error(message)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False)
+    fmt_group = parent.add_mutually_exclusive_group()
+    fmt_group.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output machine-readable JSON")
+    fmt_group.add_argument("--text", action="store_true", default=argparse.SUPPRESS, help="Force human-readable text output")
+    parent.add_argument(
+        "--fields",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Comma-separated dot-path fields to project in JSON output",
     )
-    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    parser = _JsonArgumentParser(
+        prog="spruttool",
+        description="SprutHub Smart Home CLI (SprutTool)",
+        parents=[parent],
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    # diag (alias: doctor)
+    p_diag = subparsers.add_parser(
+        "diag",
+        aliases=["doctor"],
+        help="Run single-pass hub diagnostics",
+        description="Run single-pass hub diagnostics",
+        parents=[parent],
+    )
+    p_diag.add_argument("--quiet", "-q", action="store_true", help="Empty stdout on ok; compact issues on warn/crit")
+    p_diag.add_argument("--log-count", type=int, default=50, help="Number of recent log entries to inspect (default 50)")
+    p_diag.add_argument("--log-window-minutes", type=int, default=60, help="Time window in minutes for ERROR logs (default 60)")
+    p_diag.set_defaults(func=cmd_diag)
+
+    # schema
+    p_schema = subparsers.add_parser("schema", help="Emit CLI command schema as JSON", description="Emit CLI command schema as JSON", parents=[parent])
+    p_schema.set_defaults(func=None)
+
+    # skill
+    p_skill = subparsers.add_parser("skill", help="Show or install agent SKILL.md", description="Show or install agent SKILL.md", parents=[parent])
+    skill_sub = p_skill.add_subparsers(dest="skill_action", required=True)
+    p_sk_show = skill_sub.add_parser("show", help="Print SKILL.md content", description="Print SKILL.md content", parents=[parent])
+    p_sk_show.set_defaults(func=cmd_skill_show)
+    p_sk_inst = skill_sub.add_parser("install", help="Install SKILL.md into agent directories", description="Install SKILL.md into agent directories", parents=[parent])
+    p_sk_inst.set_defaults(func=cmd_skill_install)
+
     # install
-    p_inst = subparsers.add_parser("install", help="Self-install SprutHub skill and configure credentials")
+    p_inst = subparsers.add_parser("install", help="Self-install SprutHub skill and configure credentials", description="Self-install SprutHub skill and configure credentials", parents=[parent])
     p_inst.add_argument("--host", help="SprutHub IP or hostname (e.g. 192.168.1.100)")
     p_inst.add_argument("--token", help="SprutHub local password / token")
     p_inst.add_argument("--mcp", action="store_true", help="Also register MCP server in Claude Desktop / Cursor")
     p_inst.set_defaults(func=cmd_install)
 
     # install-mcp
-    p_mcp = subparsers.add_parser("install-mcp", help="Register SprutHub MCP server in Claude Desktop / Cursor")
+    p_mcp = subparsers.add_parser("install-mcp", help="Register SprutHub MCP server in Claude Desktop / Cursor", description="Register SprutHub MCP server in Claude Desktop / Cursor", parents=[parent])
     p_mcp.add_argument("--host", help="SprutHub IP or hostname (e.g. 192.168.1.100)")
     p_mcp.add_argument("--token", help="SprutHub local password / token")
     p_mcp.add_argument("--client", choices=["claude", "cursor", "all"], default="all", help="Target client")
     p_mcp.set_defaults(func=cmd_install_mcp)
 
     # info
-    p_info = subparsers.add_parser("info", help="Get SprutHub info")
+    p_info = subparsers.add_parser("info", help="Get SprutHub info", description="Get SprutHub info", parents=[parent])
     p_info.set_defaults(func=cmd_info)
 
     # summary
-    p_summary = subparsers.add_parser("summary", help="Get comprehensive smart home dashboard summary")
-    p_summary.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_summary = subparsers.add_parser("summary", help="Get comprehensive smart home dashboard summary", description="Get comprehensive smart home dashboard summary", parents=[parent])
     p_summary.set_defaults(func=cmd_summary)
 
     # rooms
-    p_rooms = subparsers.add_parser("rooms", help="List rooms")
+    p_rooms = subparsers.add_parser("rooms", help="List rooms", description="List rooms", parents=[parent])
     p_rooms.set_defaults(func=cmd_rooms)
 
     # devices
-    p_devices = subparsers.add_parser("devices", help="List controllable accessories")
+    p_devices = subparsers.add_parser("devices", help="List controllable accessories", description="List controllable accessories", parents=[parent])
     p_devices.add_argument("--room", type=int, default=None, help="Filter by room ID")
     p_devices.add_argument("--search", "-s", type=str, default=None, help="Search by name")
     p_devices.set_defaults(func=cmd_devices)
 
     # device
-    p_device = subparsers.add_parser("device", help="Get complete accessory details")
+    p_device = subparsers.add_parser("device", help="Get complete accessory details", description="Get complete accessory details", parents=[parent])
     p_device.add_argument("accessory_id", type=int, help="Accessory ID")
     p_device.set_defaults(func=cmd_device)
 
     # switch
-    p_switch = subparsers.add_parser("switch", help="Turn switch, light, or outlet ON or OFF")
+    p_switch = subparsers.add_parser("switch", help="Turn switch, light, or outlet ON or OFF", description="Turn switch, light, or outlet ON or OFF", parents=[parent])
     p_switch.add_argument("accessory_id", type=int, help="Accessory ID")
     p_switch.add_argument("state", choices=["on", "off", "true", "false", "1", "0"], help="Target state")
     p_switch.add_argument("--service", type=int, default=None, help="Service ID (if multiple)")
     p_switch.set_defaults(func=cmd_switch)
 
     # set
-    p_set = subparsers.add_parser("set", help="Set specific characteristic value")
+    p_set = subparsers.add_parser("set", help="Set specific characteristic value", description="Set specific characteristic value", parents=[parent])
     p_set.add_argument("accessory_id", type=int, help="Accessory ID")
     p_set.add_argument("service_id", type=int, help="Service ID (sId)")
     p_set.add_argument("characteristic_id", type=int, help="Characteristic ID (cId)")
@@ -1367,7 +1886,7 @@ def main() -> None:
     p_set.set_defaults(func=cmd_set)
 
     # history
-    p_hist = subparsers.add_parser("history", help="Get historical sensor/telemetry data")
+    p_hist = subparsers.add_parser("history", help="Get historical sensor/telemetry data", description="Get historical sensor/telemetry data", parents=[parent])
     p_hist.add_argument("accessory_id", type=int, help="Accessory ID")
     p_hist.add_argument(
         "characteristic",
@@ -1388,68 +1907,99 @@ def main() -> None:
     p_hist.set_defaults(func=cmd_history)
 
     # scenarios
-    p_scenarios = subparsers.add_parser("scenarios", help="List automation scenarios")
+    p_scenarios = subparsers.add_parser("scenarios", help="List automation scenarios", description="List automation scenarios", parents=[parent])
     p_scenarios.add_argument("--search", "-s", type=str, default=None, help="Filter scenarios by name")
     p_scenarios.set_defaults(func=cmd_scenarios)
 
     # scenario
-    p_scenario = subparsers.add_parser("scenario", help="Control automation scenario")
+    p_scenario = subparsers.add_parser("scenario", help="Control automation scenario", description="Control automation scenario", parents=[parent])
     sc_sub = p_scenario.add_subparsers(dest="scenario_action", required=True)
-    p_sc_run = sc_sub.add_parser("run", help="Run scenario by name or index")
+    p_sc_run = sc_sub.add_parser("run", help="Run scenario by name or index", description="Run scenario by name or index", parents=[parent])
     p_sc_run.add_argument("scenario", help="Scenario index or name")
     p_sc_run.set_defaults(func=cmd_scenario_run)
 
     # logs
-    p_logs = subparsers.add_parser("logs", help="View recent hub logs and errors")
+    p_logs = subparsers.add_parser("logs", help="View recent hub logs and errors", description="View recent hub logs and errors", parents=[parent])
     p_logs.add_argument("--count", "-n", type=int, default=50, help="Number of log entries (default 50)")
     p_logs.add_argument("--level", help="Filter by level (e.g. ERROR, WARN, INFO)")
     p_logs.add_argument("--search", "-s", help="Filter logs by message or path")
     p_logs.set_defaults(func=cmd_logs)
 
     # extensions
-    p_exts = subparsers.add_parser("extensions", help="List installed protocols and extensions (Zigbee, BLE, etc.)")
+    p_exts = subparsers.add_parser("extensions", help="List installed protocols and extensions (Zigbee, BLE, etc.)", description="List installed protocols and extensions (Zigbee, BLE, etc.)", parents=[parent])
     p_exts.set_defaults(func=cmd_extensions)
 
     # restart
-    p_restart = subparsers.add_parser("restart", help="Restart SprutHub controller")
+    p_restart = subparsers.add_parser("restart", help="Restart SprutHub controller", description="Restart SprutHub controller", parents=[parent])
     p_restart.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     p_restart.set_defaults(func=cmd_restart)
 
     # room
-    p_room = subparsers.add_parser("room", help="Manage rooms (create, rename, delete)")
+    p_room = subparsers.add_parser("room", help="Manage rooms (create, rename, delete)", description="Manage rooms (create, rename, delete)", parents=[parent])
     room_sub = p_room.add_subparsers(dest="room_action", required=True)
 
-    p_r_create = room_sub.add_parser("create", help="Create a new room")
+    p_r_create = room_sub.add_parser("create", help="Create a new room", description="Create a new room", parents=[parent])
     p_r_create.add_argument("name", help="Room name")
     p_r_create.set_defaults(func=cmd_room_create)
 
-    p_r_rename = room_sub.add_parser("rename", help="Rename an existing room")
+    p_r_rename = room_sub.add_parser("rename", help="Rename an existing room", description="Rename an existing room", parents=[parent])
     p_r_rename.add_argument("room", help="Room ID or current name")
     p_r_rename.add_argument("new_name", help="New room name")
     p_r_rename.set_defaults(func=cmd_room_rename)
 
-    p_r_delete = room_sub.add_parser("delete", help="Delete a room")
+    p_r_delete = room_sub.add_parser("delete", help="Delete a room", description="Delete a room", parents=[parent])
     p_r_delete.add_argument("room", help="Room ID or name to delete")
     p_r_delete.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     p_r_delete.set_defaults(func=cmd_room_delete)
 
     # catalog
-    p_cat = subparsers.add_parser("catalog", help="Inspect device templates and catalog")
+    p_cat = subparsers.add_parser("catalog", help="Inspect device templates and catalog", description="Inspect device templates and catalog", parents=[parent])
     cat_sub = p_cat.add_subparsers(dest="catalog_action", required=True)
 
-    p_cat_list = cat_sub.add_parser("list", help="List device templates in catalog")
+    p_cat_list = cat_sub.add_parser("list", help="List device templates in catalog", description="List device templates in catalog", parents=[parent])
     p_cat_list.add_argument("--search", "-s", help="Search by model or manufacturer (e.g. Aubess)")
     p_cat_list.add_argument("--limit", "-l", type=int, default=50, help="Max results (default 50)")
     p_cat_list.set_defaults(func=cmd_catalog_list)
 
-    p_cat_get = cat_sub.add_parser("get", help="Get device template details")
+    p_cat_get = cat_sub.add_parser("get", help="Get device template details", description="Get device template details", parents=[parent])
     p_cat_get.add_argument("file", help="Template file path or model name")
     p_cat_get.add_argument("--store", default=None, help="Catalog store (e.g. MAIN)")
     p_cat_get.add_argument("--controller", default=None, help="Controller type (e.g. zigbee)")
     p_cat_get.set_defaults(func=cmd_catalog_get)
 
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
-    asyncio.run(args.func(args))
+    json_mode = _resolve_json_mode(args)
+    cmd_key = _get_command_key(args)
+    mutates = cmd_key in MUTATING_COMMANDS
+    is_local = cmd_key in LOCAL_COMMANDS
+
+    try:
+        if getattr(args, "text", False) and getattr(args, "fields", None) is not None:
+            raise CliError("validation_error", 2, "--fields cannot be combined with --text.")
+        if getattr(args, "fields", None) is not None:
+            _parse_fields(args.fields)
+
+        if cmd_key == "schema":
+            _emit_json(build_schema(parser), args)
+            return
+
+        coro = args.func(args)
+        if not is_local:
+            coro = asyncio.wait_for(coro, timeout=DEFAULT_TIMEOUT)
+        asyncio.run(coro)
+        if cmd_key not in ("skill show", "schema"):
+            _maybe_emit_skill_hint()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        code, exit_code, message = classify_error(exc, mutates=mutates)
+        _emit_error(code, exit_code, message, json_mode)
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

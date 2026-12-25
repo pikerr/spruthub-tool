@@ -22,6 +22,7 @@ mcp = [
 ]
 
 [project.scripts]
+spruttool = "cli:main"
 spruthubctl = "cli:main"
 sprut = "cli:main"
 spruthub-cli = "cli:main"
