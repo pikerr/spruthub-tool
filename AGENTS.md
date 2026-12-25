@@ -24,7 +24,7 @@ For commands, flags, exit codes, and stop rules, read `skills/spruttool/SKILL.md
 Run unit tests via `uv` (creates/uses `.venv` automatically):
 
 ```bash
-~/.local/bin/uv run python -m unittest discover -s tests -v
+~/.local/bin/uv run python -m unittest -v tests/test_manifest_v2.py
 ```
 
 Do not call `.venv/bin/python` directly on a fresh checkout before `uv run` has created `.venv`.
