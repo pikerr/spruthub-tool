@@ -21,6 +21,7 @@ except ImportError:
     sys.exit(1)
 
 from spruthub_client import SprutHubClient, load_config
+from scenario_service import ScenarioDefinition, ScenarioService
 
 # Configure logging to stderr (stdio is reserved for JSON-RPC MCP messages)
 logging.basicConfig(
@@ -294,6 +295,49 @@ async def sprut_list_scenarios() -> List[Dict[str, Any]]:
         }
         for s in scenarios
     ]
+
+
+scenario_service = ScenarioService(client)
+
+
+@app.tool()
+async def sprut_get_scenario(index: str) -> Dict[str, Any]:
+    """Read one scenario including data and its optimistic-concurrency fingerprint."""
+    return await scenario_service.get(index)
+
+
+@app.tool()
+async def sprut_create_scenario(
+    definition: ScenarioDefinition, dry_run: bool = True
+) -> Dict[str, Any]:
+    """Validate or create an inactive scenario; dry_run is true by default."""
+    return await scenario_service.create(definition, dry_run=dry_run)
+
+
+@app.tool()
+async def sprut_update_scenario(
+    index: str,
+    expected_fingerprint: str,
+    definition: ScenarioDefinition,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Diff or update a scenario if the fingerprint is current; read back real writes."""
+    return await scenario_service.update(
+        index, expected_fingerprint, definition, dry_run=dry_run
+    )
+
+
+@app.tool()
+async def sprut_delete_scenario(
+    index: str,
+    expected_fingerprint: str,
+    confirm_name: str,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Validate or delete a scenario only when its fingerprint and exact name match."""
+    return await scenario_service.delete(
+        index, expected_fingerprint, confirm_name, dry_run=dry_run
+    )
 
 
 @app.tool()
