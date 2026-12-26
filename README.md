@@ -3,59 +3,61 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-Высокоуровневая интеграция **SprutHub** для LLM-ассистентов (Antigravity, Claude Desktop, Cursor, Claude Code, Cline и др.) и системных администраторов.
+🌐 **English** | [Русский](README.ru.md)
 
-Предоставляет два формата работы в одном пакете:
-1. **On-Demand CLI (`spruttool`, алиасы `spruthubctl` / `sprut` / `spruthub-cli`) + Skill** — ультралегковесный запуск по требованию для терминала и AI-агентов (Antigravity, Claude Code) с нулевым оверхедом по RAM и контекстному окну (~80 мс на запрос, 0 байт RAM в простое).
-2. **MCP Server (`spruthub-mcp`)** — стандартный сервер Model Context Protocol (для клиентов без доступа к терминалу, например Claude Desktop).
+High-level **SprutHub** smart home integration for LLM assistants (Antigravity, Claude Desktop, Cursor, Claude Code, Cline, etc.) and system administrators.
 
----
-
-## Ключевые особенности
-
-* ⚡ **Прямой локальный WebSocket:** прямое подключение к хабу в локальной сети (`ws://<IP>/spruthub`), нулевые задержки (< 5 мс), полная автономность без зависимости от облака.
-* 🧠 **Семантический фасад вместо сырого RPC:** сервер берет на себя нормализацию данных, фильтрацию служебного мусора и разрешение сервисов, позволяя LLM работать за 1 шаг.
-* 🛡️ **Автоматическая нормализация типов:** упаковка базовых типов (`bool`, `int`, `float`, `str`) в структуры SprutHub (`boolValue`, `intValue` и др.).
-* 💡 **Умное переключение (`switch`):** вам не нужно знать точный `service_id` или `characteristic_id` реле — система автоматически найдёт целевую службу `Switch`/`Lightbulb`/`Outlet`.
-* 🔒 **Безопасная аутентификация:** работа по локальному паролю (токену) без необходимости хранить мастер-пароль от аккаунта.
-* 🚀 **Нулевой оверхед (Hybrid Architecture):** поддержка работы как в виде фонового MCP-сервера, так и через легковесный CLI.
+Provides two operating modes in a single package:
+1. **On-Demand CLI (`spruttool`, aliases `spruthubctl` / `sprut` / `spruthub-cli`) + Skill** — ultra-lightweight on-demand execution for terminal and AI agents (Antigravity, Claude Code) with zero idle RAM and zero context window overhead (~80 ms per request, 0 bytes RAM when idle).
+2. **MCP Server (`spruthub-mcp`)** — standard Model Context Protocol server (for clients without terminal access, such as Claude Desktop).
 
 ---
 
-## ⚡ Быстрая установка (Prompt-ready)
+## Key Features
 
-### Если вы используете AI-агента (Antigravity, Claude Code, Cursor, Cline):
-Просто отправьте вашему ассистенту сообщение со ссылкой на репозиторий:
-> «Установи https://github.com/pikerr/spruthub-tool. Мой хост: `192.168.1.100`, локальный пароль: `ВАШ_ПАРОЛЬ`»
+* ⚡ **Direct Local WebSocket:** connects directly to the hub on your local network (`ws://<IP>/spruthub`), sub-5 ms latency, 100% local without cloud dependency.
+* 🧠 **Semantic Facade over Raw RPC:** normalizes payloads, filters protocol noise, and resolves services so LLMs can act in a single step.
+* 🛡️ **Automatic Type Normalization:** wraps standard types (`bool`, `int`, `float`, `str`) into SprutHub value objects (`boolValue`, `intValue`, etc.).
+* 💡 **Smart Switching (`switch`):** no need to know exact `service_id` or `characteristic_id` — automatically locates the target `Switch`/`Lightbulb`/`Outlet` service, even by device name.
+* 🔒 **Secure Authentication:** uses the local hub password (token) without storing your cloud account master password.
+* 🚀 **Zero Overhead (Hybrid Architecture):** works both as a background MCP server and as a fast on-demand CLI.
 
-Агент прочитает [AGENTS.md](AGENTS.md) и выполнит всё сам за один шаг.
+---
 
-### Установка вручную в терминале:
+## ⚡ Quick Install (Prompt-ready)
+
+### If you use an AI agent (Antigravity, Claude Code, Cursor, Cline):
+Just send your assistant a message with the repository link:
+> "Install https://github.com/pikerr/spruthub-tool. My host is `192.168.1.100`, local password: `YOUR_PASSWORD`"
+
+The agent will read [AGENTS.md](AGENTS.md) and set everything up in one step.
+
+### Manual terminal install:
 ```bash
-uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host 192.168.1.100 --token YOUR_PASSWORD
 ```
-*(Для регистрации MCP-сервера в Claude Desktop / Cursor добавьте флаг `--mcp`)*.
+*(Add `--mcp` to also register the MCP server in Claude Desktop / Cursor)*.
 
-Команда автоматически:
-1. Сохраняет конфигурацию в `~/.config/spruthubctl/config.json` (`0600`) и синхронизирует legacy `~/.config/spruthub/config.json`, если каталог существует.
-2. Устанавливает готовый Agent Skill `spruttool` в `~/.gemini/config/skills/spruttool/`, а также в `~/.claude/skills/spruttool/` и `~/.agents/skills/spruttool/` (если эти каталоги существуют).
-3. Проверяет связь с вашим контроллером SprutHub.
+The command automatically:
+1. Saves configuration to `~/.config/spruthubctl/config.json` (`0600`) and syncs legacy `~/.config/spruthub/config.json` if the directory exists.
+2. Installs the ready-to-use `spruttool` Agent Skill into `~/.gemini/config/skills/spruttool/`, as well as `~/.claude/skills/spruttool/` and `~/.agents/skills/spruttool/` (if those directories exist).
+3. Verifies connectivity to your SprutHub controller.
 
 ---
 
-## Архитектура: Двойной интерфейс (CLI + MCP)
+## Architecture: Dual Interface (CLI + MCP)
 
 ```mermaid
 flowchart TD
-    subgraph Clients["Клиенты и Ассистенты"]
-        Claude["Claude Desktop / Cursor<br/>(клиенты без терминала)"]
-        Terminal["Antigravity / Claude Code / Терминал<br/>(on-demand агенты)"]
+    subgraph Clients["Clients & Assistants"]
+        Claude["Claude Desktop / Cursor<br/>(no-terminal clients)"]
+        Terminal["Antigravity / Claude Code / Terminal<br/>(on-demand agents)"]
     end
 
-    subgraph Package["Пакет spruthubctl"]
+    subgraph Package["Package spruthubctl"]
         CLI["CLI & Skill (cli.py)<br/>spruttool (spruthubctl / sprut)<br/>On-Demand (80ms, 0 RAM)"]
         MCP["MCP Server (server.py)<br/>spruthub-mcp<br/>Stdio JSON-RPC daemon"]
-        Core["SprutHubClient<br/>Семантический фасад & нормализация типов"]
+        Core["SprutHubClient + spruthub_domain<br/>Semantic facade, domain logic & WS transport"]
     end
 
     Hub[("SprutHub Controller<br/>ws://IP/spruthub")]
@@ -64,105 +66,104 @@ flowchart TD
     Claude -->|MCP Protocol| MCP
     CLI --> Core
     MCP --> Core
-    Core -->|Локальный WebSocket| Hub
+    Core -->|Local WebSocket| Hub
 ```
 
 ---
 
-## Инструменты и команды
+## Commands & MCP Tools
 
-*(Основная команда — `spruttool`; также доступны алиасы `spruthubctl`, `sprut` и `spruthub-cli`. Глобальные флаги: `--json`, `--text`, `--fields a,b.c`; при `!isTTY` автоматически включается JSON).*
+*(Primary command: `spruttool`; aliases: `spruthubctl`, `sprut`, `spruthub-cli`. Global flags: `--json`, `--text`, `--fields a,b.c`, `--profile NAME`, `--dry-run`; JSON mode is enabled automatically when stdout is not a TTY).*
 
-| Категория | Команда CLI | MCP Tool | Описание |
+| Category | CLI Command | MCP Tool | Description |
 |---|---|---|---|
-| **Хаб и система** | `spruttool summary` | `sprut_get_summary` | Комплексная сводка: статус хаба, аккаунт, комнаты с устройствами, расширения, статистика. |
-| | `spruttool info` | `sprut_get_hub_info` | Краткая информация о контроллере (имя, модель, серийник, версия ПО, онлайн-статус). |
-| | `spruttool restart [--yes]` | `sprut_restart_hub` | Перезагрузка контроллера / службы SprutHub. |
-| **Комнаты** | `spruttool rooms` | `sprut_list_rooms` | Список комнат со сводкой датчиков в реальном времени. |
-| | `spruttool room create <name>` | `sprut_create_room` | Создание новой комнаты. |
-| | `spruttool room rename <id> <name>` | `sprut_update_room` | Переименование существующей комнаты. |
-| | `spruttool room delete <id> [--yes]`| `sprut_delete_room` | Удаление комнаты (с подтверждением). |
-| **Устройства** | `spruttool devices [--room ID] [-s query]` | `sprut_list_devices` | Список устройств и их текущих состояний (с фильтрацией). |
-| | `spruttool device <ID>` | `sprut_get_device` | Полная развернутая структура аксессуара (сервисы, характеристики, метаданные). |
-| | `spruttool switch <ID> <on/off>` | `sprut_set_switch` | Быстрое включение/выключение любого реле, выключателя, розетки или лампы. |
-| | `spruttool set <aId> <sId> <cId> <val>` | `sprut_set_characteristic` | Установка любого значения характеристики (яркость, температура, режим). |
-| **История и датчики** | `spruttool history <ID> [char] [--days N]` | `sprut_get_history` | Выгрузка временных рядов, расчет аналитики (min/max/avg/delta) и дневных сводок. |
-| **Сценарии** | `spruttool scenarios [-s query]` | `sprut_list_scenarios` | Список настроенных сценариев автоматизации и их статус. |
-| | `spruttool scenario run <name_or_idx>` | `sprut_run_scenario` | Запуск сценария автоматизации по имени или индексу. |
-| **Диагностика** | `spruttool diag [--quiet]` *(алиас `doctor`)* | — | Однопроходная диагностика хаба, расширений, устройств и свежих `ERROR` в логах (`ok`→`0`, `warn`→`1`, `crit`→`12`). |
-| | `spruttool logs [--count N] [--level LVL]` | `sprut_get_logs` | Просмотр системных логов контроллера и ошибок драйверов. |
-| | `spruttool extensions` | `sprut_list_extensions` | Статус всех протокольных расширений (Zigbee, BLE, HomeKit, MQTT и др.). |
-| **Каталог шаблонов**| `spruttool catalog list [-s query]` | `sprut_list_catalog` | Поиск и просмотр шаблонов поддерживаемых устройств в каталоге. |
-| | `spruttool catalog get <model_or_file>` | `sprut_get_catalog_template` | Получение схемы и маппинга сервисов конкретного шаблона оборудования. |
-| **CLI / Skill** | `spruttool schema --json` | — | Машиночитаемая схема всех команд, флагов, `mutates` и `projection_fields`. |
-| | `spruttool skill show\|install` | — | Показать или установить `skills/spruttool/SKILL.md`. |
+| **Hub & System** | `spruttool summary` | `sprut_get_summary` | Comprehensive dashboard: hub status, account, rooms with devices, extensions, stats. |
+| | `spruttool info` | `sprut_get_hub_info` | Brief controller info (name, model, serial, firmware version, online status). |
+| | `spruttool restart [--yes]` | `sprut_restart_hub` | Restart the SprutHub controller service. |
+| **Rooms** | `spruttool rooms` | `sprut_list_rooms` | List rooms with real-time sensor summaries. |
+| | `spruttool room create <name>` | `sprut_create_room` | Create a new room. |
+| | `spruttool room rename <id> <name>` | `sprut_update_room` | Rename an existing room. |
+| | `spruttool room delete <id> [--yes]` | `sprut_delete_room` | Delete a room (with confirmation). |
+| | `spruttool room switch <room> <on/off>` | — | Batch switch all controllable devices in a room ON or OFF. |
+| **Devices** | `spruttool devices [--room ID] [-s query]` | `sprut_list_devices` | List devices and current states (with room filter, search, and `fields` projection). |
+| | `spruttool device <ID>` | `sprut_get_device` | Full accessory structure (services, characteristics, metadata). |
+| | `spruttool switch <ID_or_name> <on/off>` | `sprut_set_switch` | Turn any relay, switch, outlet, or light ON/OFF (by ID or name). |
+| | `spruttool set <ID_or_name> <sId> <cId> <val>` | `sprut_set_characteristic` | Set any characteristic value (brightness, temperature, mode). |
+| **History & Events** | `spruttool history <ID_or_name> [char] [--days N] [--format csv\|jsonl]` | `sprut_get_history` | Fetch time-series telemetry, compute analytics (min/max/avg/delta), and export CSV/JSONL. |
+| | `spruttool watch [-n count] [-s query]` | — | Stream live SprutHub events in real time. |
+| **Scenarios** | `spruttool scenarios [-s query]` | `sprut_list_scenarios` | List automation scenarios and their active status. |
+| | `spruttool scenario run <name_or_idx>` | `sprut_run_scenario` | Trigger an automation scenario by name or index. |
+| **Diagnostics** | `spruttool diag [--quiet]` *(alias `doctor`)* | `sprut_diag` | Single-pass diagnostics for hub, extensions, offline devices, and recent `ERROR` logs (`ok`→`0`, `warn`→`1`, `crit`→`12`). |
+| | `spruttool logs [--count N] [--level LVL]` | `sprut_get_logs` | View controller system logs and driver errors. |
+| | `spruttool extensions` | `sprut_list_extensions` | Status of installed protocol extensions (Zigbee, BLE, HomeKit, MQTT, etc.). |
+| **Template Catalog** | `spruttool catalog list [-s query]` | `sprut_list_catalog` | Search and browse supported device templates in the catalog. |
+| | `spruttool catalog get <model_or_file>` | `sprut_get_catalog_template` | Inspect schema and service mapping of a specific device template. |
+| **CLI / Skill** | `spruttool schema --json` | — | Machine-readable schema of all commands, flags, `mutates`, and `projection_fields`. |
+| | `spruttool skill show\|install` | — | Print or install `skills/spruttool/SKILL.md`. |
+| | `spruttool completion bash\|zsh` | — | Generate shell completion script for `bash` or `zsh`. |
 
-> 📖 **Полная документация низкоуровневого протокола:** [docs/SPRUTHUB_API.md](docs/SPRUTHUB_API.md) — карта всех 18 модулей и 62 RPC-методов ядра SprutHub.
-
----
-
-## Где взять токен (локальный пароль)?
-
-Всё настраивается за 10 секунд прямо из веб-интерфейса SprutHub:
-
-1. В браузере откройте веб-интерфейс хаба (`http://<IP_ХАБА>`).
-2. Перейдите в **Настройки** → **Пользователи** → откройте карточку вашего пользователя (Владелец).
-3. Скопируйте значение из поля **«Локальный пароль»** (при необходимости можно сгенерировать новый кнопкой *«Сгенерировать новый пароль»*).
+> ✨ **Product Feature Overview & Use Cases:** [docs/FEATURES.md](docs/FEATURES.md) ([Русский](docs/FEATURES.ru.md))  
+> 📖 **Low-Level Protocol Reference:** [docs/SPRUTHUB_API.md](docs/SPRUTHUB_API.md) — map of all 18 modules and 62 RPC methods of the SprutHub core.
 
 ---
 
-## Конфигурация
+## Where to Find Your Token (Local Password)?
 
-Для работы требуется всего два параметра: **IP-адрес (или хост) хаба** и **локальный пароль**.
+It takes 10 seconds in the SprutHub web UI:
 
-Конфигурация автоматически определяется по цепочке (от высшего приоритета к низшему):
-1. Переменные окружения (`SPRUTHUBCTL_*` / `SPRUTHUB_*`: `HOST`/`IP`/`WS_URL`, `TOKEN`, а также опциональные `SERIAL`, `CID`, `TIMEOUT`).
-2. Локальный файл `./config.json` в рабочей директории.
-3. Системный файл конфигурации:
-   * Linux / macOS: `~/.config/spruthubctl/config.json` (или `~/.config/spruthub/config.json`)
-   * Windows: `%APPDATA%\spruthubctl\config.json` (или `%APPDATA%\spruthub\config.json`)
+1. Open the hub web interface in your browser (`http://<HUB_IP>`).
+2. Go to **Settings** → **Users** → open your user card (Owner).
+3. Copy the value from the **Local Password** field (generate a new one if needed).
 
-Пример `config.json`:
+---
+
+## Configuration
+
+Only two parameters are required: **hub IP/host** and **local password (token)**.
+
+Configuration is resolved in priority order (highest to lowest):
+1. Environment variables (`SPRUTHUBCTL_*` / `SPRUTHUB_*`: `HOST`/`IP`/`WS_URL`, `TOKEN`, plus optional `SERIAL`, `CID`, `TIMEOUT`, `PROFILE`).
+2. Local `./config.json` in the working directory.
+3. System config file:
+   * Linux / macOS: `~/.config/spruthubctl/config.json` (or `~/.config/spruthub/config.json`)
+   * Windows: `%APPDATA%\spruthubctl\config.json` (or `%APPDATA%\spruthub\config.json`)
+
+Example `config.json`:
 ```json
 {
   "host": "192.168.1.100",
-  "token": "ВАШ_ЛОКАЛЬНЫЙ_ПАРОЛЬ"
+  "token": "YOUR_LOCAL_PASSWORD"
 }
 ```
-*(Также поддерживаются `"ws_url"`, `"serial"`, `"cid"` и `"timeout"` в секундах; значение по умолчанию для `timeout` — `20.0`).*
+*(Also supports `"ws_url"`, `"serial"`, `"cid"`, `"timeout"` in seconds (default `20.0`), and `"profiles"` / `"default_profile"` for multiple hubs).*
 
 ---
 
-## Варианты использования
+## Usage Modes
 
-### Режим 1: Skill для Antigravity / Claude Code (Рекомендуется)
+### Mode 1: Skill for Antigravity / Claude Code (Recommended)
 
-Идеальный режим: **0 байт RAM в простое, 0 лишних токенов в контексте**.
+Ideal mode: **0 bytes idle RAM, 0 extra context tokens**.
 
-Ничего вручную копировать не нужно:
+No manual copying needed:
 ```bash
-uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host 192.168.1.100 --token YOUR_PASSWORD
 ```
-Команда автоматически:
-1. Сохранит данные в `~/.config/spruthubctl/config.json` с правами доступа `600` (и синхронизирует legacy `~/.config/spruthub/config.json`, если каталог есть).
-2. Установит скилл в `~/.gemini/config/skills/spruttool/`, а также в `~/.claude/skills/spruttool/` и `~/.agents/skills/spruttool/` (если каталоги существуют).
-3. Проверит соединение с вашим хабом.
-
-После этого агент готов к управлению («выключи свет в спальне», «какая температура в кабинете»).
+This automatically saves credentials (`0600`), installs the `spruttool` skill into detected agent directories, and verifies hub connectivity.
 
 ---
 
-### Режим 2: MCP Server (для Claude Desktop / Cursor)
+### Mode 2: MCP Server (for Claude Desktop / Cursor)
 
-#### Автоматическая регистрация (Рекомендуется):
-Одной командой зарегистрирует сервер в Claude Desktop и/или Cursor (с сохранением резервной копии старого конфига):
+#### Automatic registration (Recommended):
+Registers the server in Claude Desktop and/or Cursor in one command (creating a `.bak` backup of the existing config):
 ```bash
-uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install-mcp --host 192.168.1.100 --token ВАШ_ПАРОЛЬ
+uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install-mcp --host 192.168.1.100 --token YOUR_PASSWORD
 ```
-*(Либо передайте флаг `--mcp` при первой установке: `spruttool install --mcp`, и утилита настроит и Skill, и Claude Desktop сразу)*.
+*(Or pass `--mcp` during initial install: `spruttool install --mcp`).*
 
-#### Ручная настройка:
-Если вы предпочитаете прописать конфиг вручную в `claude_desktop_config.json`:
+#### Manual configuration:
+Add to `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
@@ -171,7 +172,7 @@ uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install-mcp --h
       "args": ["--from", "git+https://github.com/pikerr/spruthub-tool[mcp]", "spruthub-mcp"],
       "env": {
         "SPRUTHUB_HOST": "192.168.1.100",
-        "SPRUTHUB_TOKEN": "ВАШ_ЛОКАЛЬНЫЙ_ПАРОЛЬ"
+        "SPRUTHUB_TOKEN": "YOUR_LOCAL_PASSWORD"
       }
     }
   }
@@ -180,6 +181,6 @@ uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install-mcp --h
 
 ---
 
-## Лицензия
+## License
 
 [MIT](LICENSE)

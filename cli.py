@@ -3,6 +3,8 @@
 
 import argparse
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 import importlib.metadata
 import json
@@ -18,9 +20,27 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
 from spruthub_client import SprutHubClient, load_config, normalize_ws_url
+from spruthub_domain import (
+    build_summary,
+    compute_history_stats,
+    evaluate_diagnostics,
+    extract_value,
+    find_room_switch_targets,
+    find_switch_target,
+    format_history_csv,
+    format_history_jsonl,
+    group_diag_issues as _group_diag_issues,
+    match_catalog_template,
+    parse_fields,
+    project_value,
+    resolve_accessory,
+    resolve_room,
+    resolve_scenario,
+    summarize_devices,
+)
 
 DEFAULT_TIMEOUT = 30.0
-FORBIDDEN_FIELD_SEGMENTS = frozenset({"__proto__", "prototype", "constructor"})
+_active_profile: str | None = None
 
 MUTATING_COMMANDS = frozenset({
     "install",
@@ -33,6 +53,7 @@ MUTATING_COMMANDS = frozenset({
     "room create",
     "room rename",
     "room delete",
+    "room switch",
 })
 
 LOCAL_COMMANDS = frozenset({
@@ -41,6 +62,7 @@ LOCAL_COMMANDS = frozenset({
     "skill show",
     "skill install",
     "schema",
+    "completion",
 })
 
 PROJECTION_FIELDS: dict[str, list[str]] = {
@@ -82,65 +104,14 @@ def _resolve_json_mode(args: argparse.Namespace) -> bool:
 
 
 def _parse_fields(raw_fields: str | None) -> list[str] | None:
-    if raw_fields is None:
-        return None
-    if not raw_fields.strip():
-        raise CliError("validation_error", 2, "--fields must not be empty.")
-    paths: list[str] = []
-    for part in raw_fields.split(","):
-        path = part.strip()
-        if not path:
-            raise CliError("validation_error", 2, "--fields contains an empty field path.")
-        segments = path.split(".")
-        for seg in segments:
-            if not seg or seg in FORBIDDEN_FIELD_SEGMENTS:
-                raise CliError("validation_error", 2, f"Invalid or forbidden field segment: '{seg}'.")
-        paths.append(path)
-    return paths
-
-
-def _project_dict(obj: dict[str, Any], paths: list[str]) -> dict[str, Any]:
-    # Parent-winner: drop paths whose strict ancestor prefix is already selected.
-    sorted_paths = sorted(set(paths), key=lambda p: (len(p.split(".")), p))
-    effective: list[str] = []
-    effective_set: set[str] = set()
-    for path in sorted_paths:
-        parts = path.split(".")
-        if any(".".join(parts[:i]) in effective_set for i in range(1, len(parts))):
-            continue
-        effective.append(path)
-        effective_set.add(path)
-
-    result: dict[str, Any] = {}
-    for path in effective:
-        parts = path.split(".")
-        src: Any = obj
-        found = True
-        for seg in parts:
-            if isinstance(src, dict) and seg in src:
-                src = src[seg]
-            else:
-                found = False
-                break
-        if not found:
-            continue
-        dst = result
-        for seg in parts[:-1]:
-            if seg not in dst or not isinstance(dst[seg], dict):
-                dst[seg] = {}
-            dst = dst[seg]
-        dst[parts[-1]] = src
-    return result
+    try:
+        return parse_fields(raw_fields)
+    except ValueError as e:
+        raise CliError("validation_error", 2, str(e)) from e
 
 
 def _project_value(data: Any, paths: list[str] | None) -> Any:
-    if not paths:
-        return data
-    if isinstance(data, list):
-        return [_project_dict(item, paths) if isinstance(item, dict) else item for item in data]
-    if isinstance(data, dict):
-        return _project_dict(data, paths)
-    return data
+    return project_value(data, paths)
 
 
 def _emit_json(data: Any, args: argparse.Namespace) -> None:
@@ -221,18 +192,10 @@ def _pad(s: Any, target_width: int, align: str = "left") -> str:
     return s_str + " " * sp
 
 
-def _extract_val(val_dict: Any) -> Any:
-    if not val_dict or not isinstance(val_dict, dict):
-        return val_dict
-    for k in ("boolValue", "intValue", "longValue", "doubleValue", "stringValue"):
-        if k in val_dict:
-            return val_dict[k]
-    return val_dict
-
-
-def get_client() -> SprutHubClient:
+def get_client(profile: str | None = None) -> SprutHubClient:
+    effective_profile = profile if profile is not None else _active_profile
     try:
-        config = load_config()
+        config = load_config(profile=effective_profile)
     except json.JSONDecodeError as e:
         raise CliError("configuration_error", 3, f"Invalid config.json: {e}") from e
     token = config.get("token")
@@ -252,9 +215,34 @@ def get_client() -> SprutHubClient:
     )
 
 
-async def cmd_info(args: argparse.Namespace) -> None:
-    client = get_client()
+@asynccontextmanager
+async def open_client(profile: str | None = None) -> AsyncIterator[SprutHubClient]:
+    client = get_client(profile=profile)
     try:
+        yield client
+    finally:
+        await client.close()
+
+
+async def _resolve_accessory_id(
+    client: SprutHubClient,
+    raw_query: str,
+) -> tuple[int, dict[str, Any] | None]:
+    query = str(raw_query).strip()
+    if query.isdigit():
+        return int(query), None
+    accessories = await client.list_accessories()
+    try:
+        acc = resolve_accessory(accessories, query)
+    except LookupError as e:
+        raise CliError("not_found", 6, str(e)) from e
+    except ValueError as e:
+        raise CliError("validation_error", 2, str(e)) from e
+    return int(acc["id"]), acc
+
+
+async def cmd_info(args: argparse.Namespace) -> None:
+    async with open_client() as client:
         info = await client.get_hub_info()
         if _resolve_json_mode(args):
             _emit_json(info, args)
@@ -265,13 +253,10 @@ async def cmd_info(args: argparse.Namespace) -> None:
         print(f"Online: {info.get('online')}")
         ver = info.get("version", {}).get("current", {}).get("version") or info.get("version")
         print(f"Version: {ver}")
-    finally:
-        await client.close()
 
 
 async def cmd_summary(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         hub_info, account, rooms, accessories, scenarios, extensions = await asyncio.gather(
             client.get_hub_info(),
             client.call("account.get", {}),
@@ -281,155 +266,24 @@ async def cmd_summary(args: argparse.Namespace) -> None:
             client.list_extensions(),
         )
 
-        ver = hub_info.get("version", {}).get("current", {})
-        plat = hub_info.get("platform", {})
-        owner = hub_info.get("owner") or account.get("email") or "Не указан"
-
-        online_accs = sum(1 for a in accessories if a.get("online", True))
-        offline_accs = len(accessories) - online_accs
-        active_scenarios = sum(1 for s in scenarios if s.get("active"))
-
-        # Category definitions
-        cat_defs = [
-            ("Выключатели и силовые реле", lambda st, a: "Switch" in st, True),
-            ("Розетки", lambda st, a: "Outlet" in st, True),
-            ("Освещение", lambda st, a: "Lightbulb" in st, True),
-            ("Термостаты и климат", lambda st, a: "Thermostat" in st or "Fan" in st, True),
-            ("Шторы и электроприводы", lambda st, a: "WindowCovering" in st, False),
-            ("Датчики климата (T / H / P)", lambda st, a: any(t in st for t in ("TemperatureSensor", "HumiditySensor", "C_AtmosphericPressureSensor")), False),
-            ("Датчики движения и освещенности", lambda st, a: any(t in st for t in ("MotionSensor", "LightSensor", "OccupancySensor")), False),
-            ("Датчики открытия (двери / окна)", lambda st, a: any(t in st for t in ("ContactSensor", "DoorSensor")), False),
-            ("Датчики безопасности (дым / газ / протечка)", lambda st, a: any(t in st for t in ("LeakSensor", "SmokeSensor", "C_GasSensor")), False),
-            ("Беспроводные выключатели и кнопки", lambda st, a: "StatelessProgrammableSwitch" in st, False),
-            ("Сетевые ретрансляторы Zigbee", lambda st, a: "C_Repeater" in st, False),
-            ("Охранные системы", lambda st, a: "SecuritySystem" in st, False),
-            ("Системный контроллер", lambda st, a: a.get("id") == 1, False),
-        ]
-
-        cat_stats = []
-        assigned_ids = set()
-
-        for name, matcher, can_be_on in cat_defs:
-            total = 0
-            online = 0
-            offline = 0
-            turned_on = 0
-
-            for a in accessories:
-                aid = a.get("id")
-                if aid in assigned_ids:
-                    continue
-
-                stypes = {s.get("type") for s in a.get("services", [])}
-                if matcher(stypes, a):
-                    assigned_ids.add(aid)
-                    total += 1
-                    is_onl = a.get("online", True)
-                    if is_onl:
-                        online += 1
-                    else:
-                        offline += 1
-
-                    if can_be_on and is_onl:
-                        is_on = False
-                        for s in a.get("services", []):
-                            if s.get("type") in ("Switch", "Lightbulb", "Outlet", "Thermostat", "Fan"):
-                                for c in s.get("characteristics", []):
-                                    ctl = c.get("control", {})
-                                    if ctl.get("type") == "On" and ctl.get("value", {}).get("boolValue") is True:
-                                        is_on = True
-                        if is_on:
-                            turned_on += 1
-
-            if total > 0:
-                cat_stats.append({
-                    "name": name,
-                    "total": total,
-                    "online": online,
-                    "offline": offline,
-                    "turned_on": turned_on if can_be_on else None,
-                })
-
-        remaining = [a for a in accessories if a.get("id") not in assigned_ids]
-        if remaining:
-            r_online = sum(1 for a in remaining if a.get("online", True))
-            cat_stats.append({
-                "name": "Прочие устройства",
-                "total": len(remaining),
-                "online": r_online,
-                "offline": len(remaining) - r_online,
-                "turned_on": None,
-            })
-
-        controllable_count = sum(c["total"] for c in cat_stats if c["turned_on"] is not None)
-        turned_on_count = sum(c["turned_on"] for c in cat_stats if c["turned_on"] is not None)
-
-        room_map = {r["id"]: {"room": r, "devices": [], "online_count": 0, "offline_count": 0, "on_count": 0} for r in rooms}
-        unassigned = []
-
-        for a in accessories:
-            rid = a.get("roomId") or a.get("room")
-            is_onl = a.get("online", True)
-            is_on = False
-            if is_onl:
-                for s in a.get("services", []):
-                    if s.get("type") in ("Switch", "Lightbulb", "Outlet", "Thermostat", "Fan"):
-                        for c in s.get("characteristics", []):
-                            ctl = c.get("control", {})
-                            if ctl.get("type") == "On" and ctl.get("value", {}).get("boolValue") is True:
-                                is_on = True
-
-            if rid in room_map:
-                room_map[rid]["devices"].append(a)
-                if is_onl:
-                    room_map[rid]["online_count"] += 1
-                else:
-                    room_map[rid]["offline_count"] += 1
-                if is_on:
-                    room_map[rid]["on_count"] += 1
-            else:
-                unassigned.append(a)
+        summary = build_summary(hub_info, account, rooms, accessories, scenarios, extensions)
 
         if _resolve_json_mode(args):
             out = {
-                "hub": {
-                    "name": hub_info.get("name"),
-                    "model": hub_info.get("model"),
-                    "serial": hub_info.get("serial"),
-                    "owner": owner,
-                    "online": hub_info.get("online"),
-                    "version": ver.get("version"),
-                    "revision": ver.get("revision"),
-                    "platform": f"{plat.get('manufacturer', '')} {plat.get('model', '')}".strip(),
-                },
-                "stats": {
-                    "rooms_total": len(rooms),
-                    "accessories_total": len(accessories),
-                    "accessories_online": online_accs,
-                    "accessories_offline": offline_accs,
-                    "controllable_total": controllable_count,
-                    "turned_on_now": turned_on_count,
-                    "scenarios_total": len(scenarios),
-                    "scenarios_active": active_scenarios,
-                    "extensions_total": len(extensions),
-                },
-                "categories": cat_stats,
-                "rooms": [
-                    {
-                        "id": rid,
-                        "name": rdata["room"].get("name"),
-                        "online": rdata["online_count"],
-                        "turned_on": rdata["on_count"],
-                        "offline": rdata["offline_count"],
-                        "total": len(rdata["devices"]),
-                        "sensors": [s.get("label") for s in rdata["room"].get("sensors", []) if s.get("label")],
-                    }
-                    for rid, rdata in sorted(room_map.items())
-                ],
+                "hub": summary["hub"],
+                "stats": summary["stats"],
+                "categories": summary["categories"],
+                "rooms": summary["rooms"],
                 "extensions": extensions,
             }
             _emit_json(out, args)
             return
+
+        ver = hub_info.get("version", {}).get("current", {}) if isinstance(hub_info.get("version"), dict) else {}
+        plat = hub_info.get("platform", {}) if isinstance(hub_info.get("platform"), dict) else {}
+        owner = summary["hub"]["owner"]
+        stats = summary["stats"]
+        cat_stats = summary["categories"]
 
         print("==========================================================================================")
         print("                            СПРУТХАБ: СВОДНЫЙ ОТЧЕТ (SUMMARY)                             ")
@@ -440,11 +294,11 @@ async def cmd_summary(args: argparse.Namespace) -> None:
         print(f"Статус:     {'🟢 ОНЛАЙН' if hub_info.get('online') else '🔴 ОФЛАЙН'} | Язык: {hub_info.get('lang')}")
         print("------------------------------------------------------------------------------------------")
         print("ОБЩАЯ СТАТИСТИКА:")
-        print(f"  • Комнат:         {len(rooms)}")
-        print(f"  • Аксессуаров:    {len(accessories)} (в сети: {online_accs}, офлайн: {offline_accs})")
-        print(f"  • Управляемых:    {controllable_count} (включено прямо сейчас: {turned_on_count})")
-        print(f"  • Сценариев:      {len(scenarios)} (активных: {active_scenarios}, выключенных: {len(scenarios) - active_scenarios})")
-        print(f"  • Расширений:     {len(extensions)} (контроллеры, мосты, службы уведомлений)")
+        print(f"  • Комнат:         {stats['rooms_total']}")
+        print(f"  • Аксессуаров:    {stats['accessories_total']} (в сети: {stats['accessories_online']}, офлайн: {stats['accessories_offline']})")
+        print(f"  • Управляемых:    {stats['controllable_total']} (включено прямо сейчас: {stats['turned_on_now']})")
+        print(f"  • Сценариев:      {stats['scenarios_total']} (активных: {stats['scenarios_active']}, выключенных: {stats['scenarios_total'] - stats['scenarios_active']})")
+        print(f"  • Расширений:     {stats['extensions_total']} (контроллеры, мосты, службы уведомлений)")
         print("------------------------------------------------------------------------------------------")
         print("УСТРОЙСТВА ПО КАТЕГОРИЯМ:")
         print(f"  {_pad('Категория', 42)} | {_pad('🟢 В сети', 11)} | {_pad('⚡ Вкл', 8)} | {_pad('🔴 Офлайн', 11)} | {_pad('Всего', 6)}")
@@ -482,30 +336,21 @@ async def cmd_summary(args: argparse.Namespace) -> None:
         print("КОМНАТЫ И РАСПРЕДЕЛЕНИЕ УСТРОЙСТВ:")
         print(f"  {_pad('ID', 4)} | {_pad('Комната', 20)} | {_pad('🟢 В сети', 11)} | {_pad('⚡ Вкл', 8)} | {_pad('🔴 Офлайн', 11)} | {_pad('Всего', 6)} | Сенсоры")
         print("  " + "-" * 92)
-        for rid, rdata in sorted(room_map.items()):
-            r = rdata["room"]
-            dev_total = len(rdata["devices"])
-            onl_cnt = rdata["online_count"]
-            on_cnt = rdata["on_count"]
-            off_cnt = rdata["offline_count"]
-            sensors = [s.get("label") for s in r.get("sensors", []) if s.get("label")]
+        for rdata in summary["rooms"]:
+            sensors = rdata["sensors"]
             sensors_str = ", ".join(sensors[:3]) if sensors else "-"
             if len(sensors) > 3:
                 sensors_str += f" (+{len(sensors)-3})"
-            print(f"  {_pad(rid, 4)} | {_pad(r.get('name'), 20)} | {_pad(onl_cnt, 11)} | {_pad(on_cnt, 8)} | {_pad(off_cnt, 11)} | {_pad(dev_total, 6)} | {sensors_str}")
+            print(f"  {_pad(rdata['id'], 4)} | {_pad(rdata['name'], 20)} | {_pad(rdata['online'], 11)} | {_pad(rdata['turned_on'], 8)} | {_pad(rdata['offline'], 11)} | {_pad(rdata['total'], 6)} | {sensors_str}")
 
-        if unassigned:
-            u_onl = sum(1 for a in unassigned if a.get("online", True))
-            u_off = len(unassigned) - u_onl
-            print(f"  {_pad('--', 4)} | {_pad('Без комнаты', 20)} | {_pad(u_onl, 11)} | {_pad('-', 8)} | {_pad(u_off, 11)} | {_pad(len(unassigned), 6)} | -")
+        unassigned = summary["unassigned"]
+        if unassigned["total"] > 0:
+            print(f"  {_pad('--', 4)} | {_pad('Без комнаты', 20)} | {_pad(unassigned['online'], 11)} | {_pad('-', 8)} | {_pad(unassigned['offline'], 11)} | {_pad(unassigned['total'], 6)} | -")
         print("==========================================================================================")
-    finally:
-        await client.close()
 
 
 async def cmd_rooms(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         rooms = await client.list_rooms()
         if _resolve_json_mode(args):
             _emit_json(rooms, args)
@@ -516,62 +361,17 @@ async def cmd_rooms(args: argparse.Namespace) -> None:
             sensors = [s.get("label") for s in r.get("sensors", []) if s.get("label")]
             sensors_str = f" [Sensors: {', '.join(sensors)}]" if sensors else ""
             print(f"  ID {r.get('id'):<4} | {r.get('name')}{sensors_str}")
-    finally:
-        await client.close()
 
 
 async def cmd_devices(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         accessories = await client.list_accessories()
-        results = []
-
-        for a in accessories:
-            a_id = a.get("id")
-            a_name = a.get("name", "Unknown")
-            a_room = a.get("roomId") or a.get("room")
-
-            if args.room is not None and a_room != args.room:
-                continue
-
-            if args.search:
-                q = args.search.lower()
-                if q not in a_name.lower():
-                    continue
-
-            services_summary = []
-            for s in a.get("services", []):
-                s_type = s.get("type")
-                if s_type == "AccessoryInformation":
-                    continue
-
-                chars_summary = []
-                for c in s.get("characteristics", []):
-                    ctl = c.get("control", {})
-                    c_name = ctl.get("type") or ctl.get("name")
-                    if c_name in ("Name", "Identify", "C_Online"):
-                        continue
-                    val = _extract_val(ctl.get("value"))
-                    chars_summary.append({
-                        "cId": c.get("cId"),
-                        "name": c_name,
-                        "value": val,
-                    })
-
-                if chars_summary:
-                    services_summary.append({
-                        "sId": s.get("sId"),
-                        "type": s_type,
-                        "characteristics": chars_summary,
-                    })
-
-            if services_summary:
-                results.append({
-                    "accessory_id": a_id,
-                    "name": a_name,
-                    "room_id": a_room,
-                    "services": services_summary,
-                })
+        results = summarize_devices(
+            accessories,
+            room_id=args.room,
+            search=args.search,
+            include_empty=False,
+        )
 
         if _resolve_json_mode(args):
             _emit_json(results, args)
@@ -585,45 +385,46 @@ async def cmd_devices(args: argparse.Namespace) -> None:
                     chars.append(f"{c['name']}={c['value']}")
             status = f" ({', '.join(chars)})" if chars else ""
             print(f"  ID {dev['accessory_id']:<5} | [Room {dev['room_id']}] {dev['name']}{status}")
-    finally:
-        await client.close()
 
 
 async def cmd_device(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         acc = await client.get_accessory(args.accessory_id)
         _emit_json(acc, args)
-    finally:
-        await client.close()
 
 
 async def cmd_switch(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
-        acc = await client.get_accessory(args.accessory_id)
-        target_sid = None
-        target_cid = None
-
-        for s in acc.get("services", []):
-            if args.service is not None and s.get("sId") != args.service:
-                continue
-            if s.get("type") in ("Switch", "Lightbulb", "Outlet"):
-                for c in s.get("characteristics", []):
-                    ctl = c.get("control", {})
-                    if ctl.get("type") == "On" or "boolValue" in ctl.get("value", {}):
-                        target_sid = s.get("sId")
-                        target_cid = c.get("cId")
-                        break
-                if target_sid:
-                    break
-
-        if target_sid is None or target_cid is None:
-            raise CliError("not_found", 6, f"Controllable switch not found on accessory {args.accessory_id}")
+    async with open_client() as client:
+        a_id, acc = await _resolve_accessory_id(client, args.accessory_id)
+        if acc is None:
+            acc = await client.get_accessory(a_id)
+        target = find_switch_target(acc, service_id=args.service)
+        if target is None:
+            raise CliError("not_found", 6, f"Controllable switch not found on accessory {a_id}")
+        target_sid, target_cid = target
 
         is_on = args.state.lower() in ("on", "true", "1")
+        status_text = "ON" if is_on else "OFF"
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "switch",
+                        "accessory_id": a_id,
+                        "service_id": target_sid,
+                        "characteristic_id": target_cid,
+                        "value": is_on,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would set accessory {a_id} to {status_text}")
+            return
+
         await client.update_characteristic(
-            a_id=args.accessory_id,
+            a_id=a_id,
             s_id=target_sid,
             c_id=target_cid,
             value=is_on,
@@ -633,7 +434,7 @@ async def cmd_switch(args: argparse.Namespace) -> None:
                 {
                     "ok": True,
                     "action": "switch",
-                    "accessory_id": args.accessory_id,
+                    "accessory_id": a_id,
                     "service_id": target_sid,
                     "characteristic_id": target_cid,
                     "value": is_on,
@@ -641,15 +442,12 @@ async def cmd_switch(args: argparse.Namespace) -> None:
                 args,
             )
             return
-        status_text = "ON" if is_on else "OFF"
-        print(f"Success: Accessory {args.accessory_id} set to {status_text}")
-    finally:
-        await client.close()
+        print(f"Success: Accessory {a_id} set to {status_text}")
 
 
 async def cmd_set(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
+        a_id, _ = await _resolve_accessory_id(client, args.accessory_id)
         # Parse value type
         val_raw = args.value
         val: Any
@@ -663,8 +461,26 @@ async def cmd_set(args: argparse.Namespace) -> None:
             except ValueError:
                 val = val_raw
 
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "set",
+                        "accessory_id": a_id,
+                        "service_id": args.service_id,
+                        "characteristic_id": args.characteristic_id,
+                        "value": val,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would set accessory {a_id} [{args.service_id}.{args.characteristic_id}] = {val}")
+            return
+
         await client.update_characteristic(
-            a_id=args.accessory_id,
+            a_id=a_id,
             s_id=args.service_id,
             c_id=args.characteristic_id,
             value=val,
@@ -674,7 +490,7 @@ async def cmd_set(args: argparse.Namespace) -> None:
                 {
                     "ok": True,
                     "action": "set",
-                    "accessory_id": args.accessory_id,
+                    "accessory_id": a_id,
                     "service_id": args.service_id,
                     "characteristic_id": args.characteristic_id,
                     "value": val,
@@ -682,16 +498,14 @@ async def cmd_set(args: argparse.Namespace) -> None:
                 args,
             )
             return
-        print(f"Success: Accessory {args.accessory_id} [{args.service_id}.{args.characteristic_id}] = {val}")
-    finally:
-        await client.close()
+        print(f"Success: Accessory {a_id} [{args.service_id}.{args.characteristic_id}] = {val}")
 
 
 async def cmd_history(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
-        a_id = args.accessory_id
-        acc = await client.get_accessory(a_id)
+    async with open_client() as client:
+        a_id, acc = await _resolve_accessory_id(client, args.accessory_id)
+        if acc is None:
+            acc = await client.get_accessory(a_id)
 
         # Build list of available characteristics
         telemetry_chars = []
@@ -715,7 +529,7 @@ async def cmd_history(args: argparse.Namespace) -> None:
                     "C_CatalogId",
                 ):
                     continue
-                val = _extract_val(ctl.get("value"))
+                val = extract_value(ctl.get("value"))
                 telemetry_chars.append({
                     "sId": sid,
                     "cId": cid,
@@ -805,22 +619,17 @@ async def cmd_history(args: argparse.Namespace) -> None:
             {"sName": str(target_sid or ""), "cName": str(target_cid), "type": "Unknown", "current": None},
         )
 
-        num_values = []
-        for r in records:
-            v = _extract_val(r.get("value"))
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                num_values.append(float(v))
+        export_fmt = getattr(args, "format", "default")
+        if export_fmt == "csv":
+            print(format_history_csv(records), end="")
+            return
+        if export_fmt == "jsonl":
+            out_jsonl = format_history_jsonl(records)
+            if out_jsonl:
+                print(out_jsonl)
+            return
 
-        stats = {}
-        if num_values:
-            stats = {
-                "count": len(num_values),
-                "min": min(num_values),
-                "max": max(num_values),
-                "avg": sum(num_values) / len(num_values),
-                "latest": num_values[0],
-                "delta": max(num_values) - min(num_values),
-            }
+        stats = compute_history_stats(records)
 
         if _resolve_json_mode(args):
             out = {
@@ -858,7 +667,7 @@ async def cmd_history(args: argparse.Namespace) -> None:
             by_day = {}
             for r in records:
                 dt_day = datetime.fromtimestamp(r["timestamp"] / 1000).strftime("%Y-%m-%d")
-                val = _extract_val(r.get("value"))
+                val = extract_value(r.get("value"))
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     by_day.setdefault(dt_day, []).append(float(val))
 
@@ -870,15 +679,12 @@ async def cmd_history(args: argparse.Namespace) -> None:
             print("\nRecent points (up to 15):")
             for r in records[:15]:
                 dt_str = datetime.fromtimestamp(r["timestamp"] / 1000).strftime("%H:%M:%S")
-                val = _extract_val(r.get("value"))
+                val = extract_value(r.get("value"))
                 print(f"  {dt_str} | {val}")
-    finally:
-        await client.close()
 
 
 async def cmd_scenarios(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         scenarios = await client.list_scenarios()
         if args.search:
             q = args.search.lower()
@@ -896,38 +702,36 @@ async def cmd_scenarios(args: argparse.Namespace) -> None:
             rooms = s.get("rooms", [])
             rooms_str = f" [Rooms: {rooms}]" if rooms else ""
             print(f"  [{idx:>3}] {name:<35} | {status}{rooms_str}")
-    finally:
-        await client.close()
 
 
 async def cmd_scenario_run(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         scenarios = await client.list_scenarios()
-        target_index = None
-        target_name = None
+        try:
+            matched = resolve_scenario(scenarios, str(args.scenario))
+        except LookupError as e:
+            raise CliError("not_found", 6, str(e)) from e
+        except ValueError as e:
+            raise CliError("validation_error", 2, str(e)) from e
 
-        query = str(args.scenario).strip()
-        for s in scenarios:
-            if str(s.get("index")) == query:
-                target_index = s.get("index")
-                target_name = s.get("name")
-                break
-            if query.lower() == (s.get("name") or "").lower():
-                target_index = s.get("index")
-                target_name = s.get("name")
-                break
+        target_index = matched.get("index")
+        target_name = matched.get("name")
 
-        if not target_index:
-            matches = [s for s in scenarios if query.lower() in (s.get("name") or "").lower()]
-            if len(matches) == 1:
-                target_index = matches[0].get("index")
-                target_name = matches[0].get("name")
-            elif len(matches) > 1:
-                matches_desc = ", ".join(f"[{m.get('index')}] {m.get('name')}" for m in matches)
-                raise CliError("validation_error", 2, f"Ambiguous scenario name '{query}'. Matches: {matches_desc}")
-            else:
-                raise CliError("not_found", 6, f"Scenario '{query}' not found.")
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "scenario run",
+                        "scenario_index": target_index,
+                        "name": target_name,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would execute scenario '{target_name}' [index {target_index}].")
+            return
 
         await client.run_scenario(target_index)
         if _resolve_json_mode(args):
@@ -942,13 +746,10 @@ async def cmd_scenario_run(args: argparse.Namespace) -> None:
             )
             return
         print(f"Success: Scenario '{target_name}' [index {target_index}] executed.")
-    finally:
-        await client.close()
 
 
 async def cmd_logs(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         from datetime import datetime
 
         logs = await client.get_logs(count=args.count or 50)
@@ -979,13 +780,10 @@ async def cmd_logs(args: argparse.Namespace) -> None:
             path = l.get("path") or ""
             msg = l.get("message") or ""
             print(f"[{dt_str}] [{lvl:<5}] [{path}]: {msg}")
-    finally:
-        await client.close()
 
 
 async def cmd_extensions(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         exts = await client.list_extensions()
         if _resolve_json_mode(args):
             _emit_json(exts, args)
@@ -999,11 +797,16 @@ async def cmd_extensions(args: argparse.Namespace) -> None:
             online = "ONLINE" if e.get("online", True) else "OFFLINE"
             enabled = "ENABLED" if e.get("enabled", True) else "DISABLED"
             print(f"  ID {e_id:<2} | {name:<20} | Type: {etype:<12} | {enabled} | {online}")
-    finally:
-        await client.close()
 
 
 async def cmd_restart(args: argparse.Namespace) -> None:
+    if getattr(args, "dry_run", False):
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "dry_run": True, "action": "restart"}, args)
+            return
+        print("[DRY-RUN] Would send restart signal to SprutHub controller.")
+        return
+
     if not args.yes:
         if not sys.stdin.isatty():
             raise CliError("confirmation_required", 7, "Restart requires explicit confirmation. Re-run with --yes.")
@@ -1012,15 +815,12 @@ async def cmd_restart(args: argparse.Namespace) -> None:
             print("Restart aborted.")
             return
 
-    client = get_client()
-    try:
+    async with open_client() as client:
         await client.restart_hub()
         if _resolve_json_mode(args):
             _emit_json({"ok": True, "action": "restart"}, args)
             return
         print("Success: Restart signal sent to SprutHub controller.")
-    finally:
-        await client.close()
 
 
 async def cmd_room_create(args: argparse.Namespace) -> None:
@@ -1028,16 +828,20 @@ async def cmd_room_create(args: argparse.Namespace) -> None:
     if not name:
         raise CliError("validation_error", 2, "Room name cannot be empty.")
 
-    client = get_client()
-    try:
+    if getattr(args, "dry_run", False):
+        if _resolve_json_mode(args):
+            _emit_json({"ok": True, "dry_run": True, "action": "room create", "name": name}, args)
+            return
+        print(f"[DRY-RUN] Would create room '{name}'.")
+        return
+
+    async with open_client() as client:
         res = await client.create_room(name)
         new_id = res.get("id")
         if _resolve_json_mode(args):
             _emit_json({"ok": True, "action": "room create", "room_id": new_id, "name": name}, args)
             return
         print(f"Success: Room '{name}' created with ID {new_id}.")
-    finally:
-        await client.close()
 
 
 async def cmd_room_rename(args: argparse.Namespace) -> None:
@@ -1046,62 +850,63 @@ async def cmd_room_rename(args: argparse.Namespace) -> None:
     if not new_name:
         raise CliError("validation_error", 2, "New room name cannot be empty.")
 
-    client = get_client()
-    try:
+    async with open_client() as client:
         rooms = await client.list_rooms()
-        room_id = None
-        current_name = None
-
-        if target.isdigit():
-            r_id = int(target)
-            for r in rooms:
-                if r.get("id") == r_id:
-                    room_id = r_id
-                    current_name = r.get("name")
-                    break
-        if room_id is None:
-            for r in rooms:
-                if r.get("name", "").lower() == target.lower():
-                    room_id = r.get("id")
-                    current_name = r.get("name")
-                    break
-
-        if room_id is None:
+        matched_room = resolve_room(rooms, target)
+        if matched_room is None:
             raise CliError("not_found", 6, f"Room '{target}' not found.")
+        room_id = matched_room["id"]
+        current_name = matched_room.get("name")
+
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "room rename",
+                        "room_id": room_id,
+                        "current_name": current_name,
+                        "name": new_name,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would rename room ID {room_id} ('{current_name}') to '{new_name}'.")
+            return
 
         await client.update_room(room_id=room_id, name=new_name)
         if _resolve_json_mode(args):
             _emit_json({"ok": True, "action": "room rename", "room_id": room_id, "name": new_name}, args)
             return
         print(f"Success: Room ID {room_id} ('{current_name}') renamed to '{new_name}'.")
-    finally:
-        await client.close()
 
 
 async def cmd_room_delete(args: argparse.Namespace) -> None:
     target = str(args.room).strip()
-    client = get_client()
-    try:
+    async with open_client() as client:
         rooms = await client.list_rooms()
-        room_id = None
-        room_name = None
-
-        if target.isdigit():
-            r_id = int(target)
-            for r in rooms:
-                if r.get("id") == r_id:
-                    room_id = r_id
-                    room_name = r.get("name")
-                    break
-        if room_id is None:
-            for r in rooms:
-                if r.get("name", "").lower() == target.lower():
-                    room_id = r.get("id")
-                    room_name = r.get("name")
-                    break
-
-        if room_id is None:
+        matched_room = resolve_room(rooms, target)
+        if matched_room is None:
             raise CliError("not_found", 6, f"Room '{target}' not found.")
+        room_id = matched_room["id"]
+        room_name = matched_room.get("name")
+
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "room delete",
+                        "room_id": room_id,
+                        "name": room_name,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would delete room '{room_name}' (ID {room_id}).")
+            return
 
         if not args.yes:
             if not sys.stdin.isatty():
@@ -1120,13 +925,135 @@ async def cmd_room_delete(args: argparse.Namespace) -> None:
             _emit_json({"ok": True, "action": "room delete", "room_id": room_id, "name": room_name}, args)
             return
         print(f"Success: Room '{room_name}' (ID {room_id}) deleted.")
-    finally:
-        await client.close()
+
+
+async def cmd_room_switch(args: argparse.Namespace) -> None:
+    target = str(args.room).strip()
+    is_on = args.state.lower() in ("on", "true", "1")
+    status_text = "ON" if is_on else "OFF"
+
+    async with open_client() as client:
+        rooms, accessories = await asyncio.gather(
+            client.list_rooms(),
+            client.list_accessories(),
+        )
+        matched_room = resolve_room(rooms, target)
+        if matched_room is None:
+            raise CliError("not_found", 6, f"Room '{target}' not found.")
+        room_id = matched_room["id"]
+        room_name = matched_room.get("name")
+        targets = find_room_switch_targets(accessories, room_id)
+        target_dicts = [
+            {
+                "accessory_id": aid,
+                "service_id": sid,
+                "characteristic_id": cid,
+                "name": name,
+            }
+            for aid, sid, cid, name in targets
+        ]
+
+        if getattr(args, "dry_run", False):
+            if _resolve_json_mode(args):
+                _emit_json(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "action": "room switch",
+                        "room_id": room_id,
+                        "room_name": room_name,
+                        "value": is_on,
+                        "count": len(targets),
+                        "targets": target_dicts,
+                    },
+                    args,
+                )
+                return
+            print(f"[DRY-RUN] Would switch {len(targets)} device(s) in room '{room_name}' (ID {room_id}) to {status_text}.")
+            return
+
+        for aid, sid, cid, _ in targets:
+            await client.update_characteristic(a_id=aid, s_id=sid, c_id=cid, value=is_on)
+
+        if _resolve_json_mode(args):
+            _emit_json(
+                {
+                    "ok": True,
+                    "action": "room switch",
+                    "room_id": room_id,
+                    "room_name": room_name,
+                    "value": is_on,
+                    "count": len(targets),
+                    "targets": target_dicts,
+                },
+                args,
+            )
+            return
+        print(f"Success: Switched {len(targets)} device(s) in room '{room_name}' (ID {room_id}) to {status_text}.")
+
+
+async def cmd_watch(args: argparse.Namespace) -> None:
+    json_mode = _resolve_json_mode(args)
+    search = args.search.lower() if getattr(args, "search", None) else None
+    max_count = getattr(args, "count", None)
+    printed = 0
+
+    async with open_client() as client:
+        async for event in client.watch_events():
+            raw = json.dumps(event, ensure_ascii=False)
+            if search and search not in raw.lower():
+                continue
+            if json_mode:
+                print(raw, flush=True)
+            else:
+                print(f"[EVENT] {raw}", flush=True)
+            printed += 1
+            if max_count is not None and printed >= max_count:
+                break
+
+
+async def cmd_completion(args: argparse.Namespace) -> None:
+    parser = build_parser()
+    commands: list[str] = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            commands = sorted(action.choices.keys())
+            break
+    cmd_list = " ".join(commands)
+
+    if args.shell == "bash":
+        script = f"""# bash completion for spruttool
+_spruttool_completions() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    local commands="{cmd_list}"
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${{commands}}" -- "${{cur}}") )
+    fi
+}}
+complete -F _spruttool_completions spruttool spruthubctl sprut
+"""
+    else:
+        zsh_cmds = "\n".join(f"        '{c}'" for c in commands)
+        script = f"""#compdef spruttool spruthubctl sprut
+_spruttool() {{
+    local -a commands
+    commands=(
+{zsh_cmds}
+    )
+    _arguments '1:command:->cmds'
+    case "$state" in
+        cmds)
+            _describe 'command' commands
+            ;;
+    esac
+}}
+compdef _spruttool spruttool spruthubctl sprut
+"""
+    print(script, end="")
 
 
 async def cmd_catalog_list(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         cats = await client.list_catalog(search=args.search, limit=args.limit or 50)
         if _resolve_json_mode(args):
             _emit_json(cats, args)
@@ -1140,31 +1067,17 @@ async def cmd_catalog_list(args: argparse.Namespace) -> None:
             f = c.get("file") or "-"
             s = c.get("store") or "MAIN"
             print(f"  [{ctl:<6}] {man:<15} | Model: {m:<15} | File: {f} ({s})")
-    finally:
-        await client.close()
 
 
 async def cmd_catalog_get(args: argparse.Namespace) -> None:
-    client = get_client()
-    try:
+    async with open_client() as client:
         store = args.store
         controller = args.controller
         file_path = args.file
 
         if not store or not controller:
             cats = await client.list_catalog(search=file_path, limit=10)
-            matched = None
-            for c in cats:
-                if (
-                    c.get("file") == file_path
-                    or file_path in c.get("file", "")
-                    or file_path.lower() == (c.get("model") or "").lower()
-                ):
-                    matched = c
-                    break
-            if not matched and cats:
-                matched = cats[0]
-
+            matched = match_catalog_template(cats, file_path)
             if not matched:
                 raise CliError("not_found", 6, f"Catalog template '{file_path}' not found.")
 
@@ -1186,8 +1099,6 @@ async def cmd_catalog_get(args: argparse.Namespace) -> None:
             except Exception:
                 pass
         print(json.dumps(cat_details, indent=2, ensure_ascii=False))
-    finally:
-        await client.close()
 
 
 SKILL_FILE = BASE_DIR / "skills" / "spruttool" / "SKILL.md"
@@ -1257,64 +1168,14 @@ async def cmd_skill_install(args: argparse.Namespace) -> None:
         print(f"✓ Installed Skill for {target}")
 
 
-def _group_diag_issues(raw_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for item in raw_issues:
-        key = (item["code"], item["component"], item["severity"], item["actionable_fix"])
-        entry = grouped.get(key)
-        if entry is None:
-            entry = {
-                "code": item["code"],
-                "component": item["component"],
-                "severity": item["severity"],
-                "count": 0,
-                "targets": [],
-                "cause": item["cause"],
-                "actionable_fix": item["actionable_fix"],
-            }
-            grouped[key] = entry
-        entry["count"] += 1
-        target = item.get("target")
-        if target and len(entry["targets"]) < 5:
-            entry["targets"].append(target)
-
-    out: list[dict[str, Any]] = []
-    for entry in grouped.values():
-        entry["targets_truncated"] = max(0, entry["count"] - len(entry["targets"]))
-        out.append(entry)
-    return out
-
-
 async def cmd_diag(args: argparse.Namespace) -> None:
-    client = get_client()
     json_mode = _resolve_json_mode(args)
     quiet = bool(getattr(args, "quiet", False))
     log_count = int(getattr(args, "log_count", 50) or 50)
     log_window_min = int(getattr(args, "log_window_minutes", 60) or 60)
-    raw_issues: list[dict[str, Any]] = []
 
-    try:
+    async with open_client() as client:
         hub_info = await client.get_hub_info()
-        ver_cur = hub_info.get("version", {}).get("current", {}) if isinstance(hub_info.get("version"), dict) else {}
-        hub_online = hub_info.get("online") if isinstance(hub_info, dict) else None
-        hub_summary = {
-            "name": hub_info.get("name") if isinstance(hub_info, dict) else None,
-            "model": hub_info.get("model") if isinstance(hub_info, dict) else None,
-            "serial": hub_info.get("serial") if isinstance(hub_info, dict) else None,
-            "online": hub_online,
-            "version": ver_cur.get("version") or (hub_info.get("version") if isinstance(hub_info.get("version"), str) else None),
-        }
-
-        if not hub_info or hub_online is False:
-            raw_issues.append({
-                "code": "HUB_OFFLINE",
-                "component": "hub",
-                "severity": "crit",
-                "target": hub_summary.get("name") or hub_summary.get("serial") or "hub",
-                "cause": "Hub reported offline or empty hub.list response.",
-                "actionable_fix": "Check power/network connectivity of the SprutHub controller.",
-            })
-
         ext_res, acc_res, log_res = await asyncio.gather(
             client.list_extensions(),
             client.list_accessories(),
@@ -1322,119 +1183,47 @@ async def cmd_diag(args: argparse.Namespace) -> None:
             return_exceptions=True,
         )
 
-        extensions_degraded: int | None = None
-        if isinstance(ext_res, list):
-            extensions_degraded = 0
-            for e in ext_res:
-                if not e.get("enabled", True):
-                    continue
-                if e.get("state") != "LOADED" or e.get("online") is False:
-                    extensions_degraded += 1
-                    btype = e.get("bundleType") or "OTHER"
-                    sev = "crit" if btype == "CONTROLLER" else "warn"
-                    raw_issues.append({
-                        "code": "EXTENSION_DEGRADED",
-                        "component": f"extension:{btype.lower()}",
-                        "severity": sev,
-                        "target": e.get("name") or str(e.get("id")),
-                        "cause": f"Extension state={e.get('state')}, online={e.get('online')}.",
-                        "actionable_fix": "Inspect extension status or restart the affected controller/bridge.",
-                    })
+    payload, exit_code = evaluate_diagnostics(
+        hub_info,
+        ext_res,
+        acc_res,
+        log_res,
+        log_window_minutes=log_window_min,
+    )
+    status = payload["status"]
+    hub_summary = payload["hub"]
+    counts = payload["counts"]
+    issues = payload["issues"]
 
-        accessories_total: int | None = None
-        accessories_online: int | None = None
-        accessories_offline: int | None = None
-        if isinstance(acc_res, list):
-            accessories_total = len(acc_res)
-            accessories_offline = sum(1 for a in acc_res if a.get("online") is False)
-            accessories_online = accessories_total - accessories_offline
-            if accessories_offline > 0:
-                sev = "crit" if (accessories_total > 0 and accessories_offline == accessories_total) else "warn"
-                for a in acc_res:
-                    if a.get("online") is False:
-                        raw_issues.append({
-                            "code": "ACCESSORY_OFFLINE",
-                            "component": "accessory",
-                            "severity": sev,
-                            "target": f"{a.get('name') or 'Accessory'} (#{a.get('id')})",
-                            "cause": "Accessory reported online=false.",
-                            "actionable_fix": "Check device power, battery, or Zigbee/BLE range.",
-                        })
+    if status == "ok" and quiet:
+        return
 
-        recent_errors: int | None = None
-        if isinstance(log_res, list):
-            recent_errors = 0
-            now_ms = time.time() * 1000.0
-            window_ms = log_window_min * 60 * 1000.0
-            for entry in log_res:
-                lvl = (entry.get("level") or "").upper()
-                ts = entry.get("time") or 0
-                if "ERROR" in lvl and ts > 0 and (now_ms - ts) <= window_ms:
-                    recent_errors += 1
-                    path = entry.get("path") or "unknown"
-                    raw_issues.append({
-                        "code": "LOG_ERROR",
-                        "component": path,
-                        "severity": "warn",
-                        "target": (entry.get("message") or "").strip()[:80] or path,
-                        "cause": f"Recent ERROR log in {path} within last {log_window_min}m.",
-                        "actionable_fix": f"Inspect logs with `spruttool logs --level ERROR --search \"{path}\"`.",
-                    })
+    if json_mode:
+        _emit_json(payload, args)
+    else:
+        if not quiet:
+            def _fmt(v: Any) -> str:
+                return "N/A" if v is None else str(v)
 
-        issues = _group_diag_issues(raw_issues)
-        if any(i["severity"] == "crit" for i in issues):
-            status, exit_code = "crit", 12
-        elif any(i["severity"] == "warn" for i in issues):
-            status, exit_code = "warn", 1
-        else:
-            status, exit_code = "ok", 0
+            print(f"Diag Status: {status.upper()}")
+            print(
+                f"Hub: {_fmt(hub_summary['name'])} | Model: {_fmt(hub_summary['model'])} | "
+                f"Serial: {_fmt(hub_summary['serial'])} | Version: {_fmt(hub_summary['version'])} | "
+                f"Online: {_fmt(hub_summary['online'])}"
+            )
+            print(
+                f"Counts: accessories={_fmt(counts['accessories_total'])} (online={_fmt(counts['accessories_online'])}, "
+                f"offline={_fmt(counts['accessories_offline'])}), extensions_degraded={_fmt(counts['extensions_degraded'])}, "
+                f"recent_errors={_fmt(counts['recent_errors'])}"
+            )
+        for iss in issues:
+            extra = f" ... and {iss['targets_truncated']} more ({iss['count']})" if iss["targets_truncated"] else ""
+            targets_str = ", ".join(iss["targets"]) + extra
+            print(f"[{iss['severity'].upper()}] {iss['code']} ({iss['component']}): {targets_str}")
+            print(f"  Fix: {iss['actionable_fix']}")
 
-        if status == "ok" and quiet:
-            if exit_code != 0:
-                sys.exit(exit_code)
-            return
-
-        payload = {
-            "status": status,
-            "hub": hub_summary,
-            "counts": {
-                "accessories_total": accessories_total,
-                "accessories_online": accessories_online,
-                "accessories_offline": accessories_offline,
-                "extensions_degraded": extensions_degraded,
-                "recent_errors": recent_errors,
-            },
-            "issues": issues,
-        }
-
-        if json_mode:
-            _emit_json(payload, args)
-        else:
-            if not quiet:
-                def _fmt(v: Any) -> str:
-                    return "N/A" if v is None else str(v)
-
-                print(f"Diag Status: {status.upper()}")
-                print(
-                    f"Hub: {_fmt(hub_summary['name'])} | Model: {_fmt(hub_summary['model'])} | "
-                    f"Serial: {_fmt(hub_summary['serial'])} | Version: {_fmt(hub_summary['version'])} | "
-                    f"Online: {_fmt(hub_summary['online'])}"
-                )
-                print(
-                    f"Counts: accessories={_fmt(accessories_total)} (online={_fmt(accessories_online)}, "
-                    f"offline={_fmt(accessories_offline)}), extensions_degraded={_fmt(extensions_degraded)}, "
-                    f"recent_errors={_fmt(recent_errors)}"
-                )
-            for iss in issues:
-                extra = f" ... and {iss['targets_truncated']} more ({iss['count']})" if iss["targets_truncated"] else ""
-                targets_str = ", ".join(iss["targets"]) + extra
-                print(f"[{iss['severity'].upper()}] {iss['code']} ({iss['component']}): {targets_str}")
-                print(f"  Fix: {iss['actionable_fix']}")
-
-        if exit_code != 0:
-            sys.exit(exit_code)
-    finally:
-        await client.close()
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 def _action_type_name(action: argparse.Action) -> str | None:
@@ -1545,17 +1334,19 @@ def build_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
     }
 
 
-async def cmd_install(args: argparse.Namespace) -> None:
-    host = args.host
-    token = args.token
-
-    # Load existing config if available (without relying on fallback localhost ws_url)
+def _resolve_install_credentials(
+    host: str | None,
+    token: str | None,
+    usage: str,
+) -> tuple[str, str]:
+    """Resolve host and token from CLI args, existing config, or interactive prompts."""
     config = load_config()
     raw_cfg_host = config.get("host") or config.get("ip")
     if not raw_cfg_host and config.get("ws_url"):
         ws = config["ws_url"]
         if ws != "ws://127.0.0.1/spruthub":
             import urllib.parse
+
             parsed = urllib.parse.urlparse(ws)
             raw_cfg_host = parsed.hostname or ws
 
@@ -1587,9 +1378,18 @@ async def cmd_install(args: argparse.Namespace) -> None:
         raise CliError(
             "validation_error",
             2,
-            f"Missing required connection parameters: {', '.join(missing)}. "
-            "Usage: spruttool install --host 192.168.1.100 --token YOUR_TOKEN [--mcp]",
+            f"Missing required connection parameters: {', '.join(missing)}. Usage: {usage}",
         )
+
+    return host, token
+
+
+async def cmd_install(args: argparse.Namespace) -> None:
+    host, token = _resolve_install_credentials(
+        args.host,
+        args.token,
+        "spruttool install --host 192.168.1.100 --token YOUR_TOKEN [--mcp]",
+    )
 
     # Save XDG config (preferred ~/.config/spruthubctl/config.json with legacy fallback)
     if os.name == "nt":
@@ -1722,49 +1522,11 @@ def register_mcp_server(config_path: Path, host: str, token: str, client_name: s
 
 
 async def cmd_install_mcp(args: argparse.Namespace) -> None:
-    config = load_config()
-    raw_cfg_host = config.get("host") or config.get("ip")
-    if not raw_cfg_host and config.get("ws_url"):
-        ws = config["ws_url"]
-        if ws != "ws://127.0.0.1/spruthub":
-            import urllib.parse
-            parsed = urllib.parse.urlparse(ws)
-            raw_cfg_host = parsed.hostname or ws
-
-    existing_host = raw_cfg_host if raw_cfg_host not in ("127.0.0.1", "localhost") else None
-    existing_token = config.get("token")
-
-    host = args.host
-    token = args.token
-
-    if not host:
-        if sys.stdin.isatty():
-            prompt = f"SprutHub IP or host [{existing_host}]: " if existing_host else "SprutHub IP or host (e.g. 192.168.1.100): "
-            user_input = input(prompt).strip()
-            host = user_input or existing_host
-        else:
-            host = existing_host
-
-    if not token:
-        if sys.stdin.isatty():
-            token_prompt = "SprutHub local password / token [keep existing]: " if existing_token else "SprutHub local password / token: "
-            user_input = input(token_prompt).strip()
-            token = user_input or existing_token
-        else:
-            token = existing_token
-
-    if not host or not token:
-        missing = []
-        if not host:
-            missing.append("--host <IP>")
-        if not token:
-            missing.append("--token <TOKEN>")
-        raise CliError(
-            "validation_error",
-            2,
-            f"Missing required connection parameters: {', '.join(missing)}. "
-            "Usage: spruttool install-mcp --host 192.168.1.100 --token YOUR_TOKEN [--client claude|cursor|all]",
-        )
+    host, token = _resolve_install_credentials(
+        args.host,
+        args.token,
+        "spruttool install-mcp --host 192.168.1.100 --token YOUR_TOKEN [--client claude|cursor|all]",
+    )
 
     claude_cfg = get_claude_desktop_config_path()
     cursor_cfg = get_cursor_mcp_config_path()
@@ -1801,6 +1563,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=argparse.SUPPRESS,
         help="Comma-separated dot-path fields to project in JSON output",
+    )
+    parent.add_argument(
+        "--profile",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Named hub profile from config.json",
+    )
+    parent.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Simulate mutating commands without modifying hub state",
     )
 
     parser = _JsonArgumentParser(
@@ -1874,14 +1648,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # switch
     p_switch = subparsers.add_parser("switch", help="Turn switch, light, or outlet ON or OFF", description="Turn switch, light, or outlet ON or OFF", parents=[parent])
-    p_switch.add_argument("accessory_id", type=int, help="Accessory ID")
+    p_switch.add_argument("accessory_id", type=str, help="Accessory ID or name")
     p_switch.add_argument("state", choices=["on", "off", "true", "false", "1", "0"], help="Target state")
     p_switch.add_argument("--service", type=int, default=None, help="Service ID (if multiple)")
     p_switch.set_defaults(func=cmd_switch)
 
     # set
     p_set = subparsers.add_parser("set", help="Set specific characteristic value", description="Set specific characteristic value", parents=[parent])
-    p_set.add_argument("accessory_id", type=int, help="Accessory ID")
+    p_set.add_argument("accessory_id", type=str, help="Accessory ID or name")
     p_set.add_argument("service_id", type=int, help="Service ID (sId)")
     p_set.add_argument("characteristic_id", type=int, help="Characteristic ID (cId)")
     p_set.add_argument("value", help="Value to set")
@@ -1889,7 +1663,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # history
     p_hist = subparsers.add_parser("history", help="Get historical sensor/telemetry data", description="Get historical sensor/telemetry data", parents=[parent])
-    p_hist.add_argument("accessory_id", type=int, help="Accessory ID")
+    p_hist.add_argument("accessory_id", type=str, help="Accessory ID or name")
     p_hist.add_argument(
         "characteristic",
         nargs="?",
@@ -1905,6 +1679,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Max records limit (default: 500 without range, 10000 with --days/--hours)",
+    )
+    p_hist.add_argument(
+        "--format",
+        choices=["default", "csv", "jsonl"],
+        default="default",
+        help="Output format (default, csv, jsonl)",
     )
     p_hist.set_defaults(func=cmd_history)
 
@@ -1954,6 +1734,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_r_delete.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     p_r_delete.set_defaults(func=cmd_room_delete)
 
+    p_r_switch = room_sub.add_parser("switch", help="Turn all switchable devices in a room ON or OFF", description="Turn all switchable devices in a room ON or OFF", parents=[parent])
+    p_r_switch.add_argument("room", help="Room ID or name")
+    p_r_switch.add_argument("state", choices=["on", "off", "true", "false", "1", "0"], help="Target state")
+    p_r_switch.set_defaults(func=cmd_room_switch)
+
+    # watch
+    p_watch = subparsers.add_parser("watch", help="Stream live events from SprutHub", description="Stream live events from SprutHub", parents=[parent])
+    p_watch.add_argument("--count", "-n", type=int, default=None, help="Maximum number of events to print before exiting")
+    p_watch.add_argument("--search", "-s", type=str, default=None, help="Substring filter on event JSON")
+    p_watch.set_defaults(func=cmd_watch)
+
+    # completion
+    p_comp = subparsers.add_parser("completion", help="Generate shell completion script (bash or zsh)", description="Generate shell completion script (bash or zsh)", parents=[parent])
+    p_comp.add_argument("shell", choices=["bash", "zsh"], help="Target shell")
+    p_comp.set_defaults(func=cmd_completion)
+
     # catalog
     p_cat = subparsers.add_parser("catalog", help="Inspect device templates and catalog", description="Inspect device templates and catalog", parents=[parent])
     cat_sub = p_cat.add_subparsers(dest="catalog_action", required=True)
@@ -1973,12 +1769,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    global _active_profile
     parser = build_parser()
     args = parser.parse_args()
     json_mode = _resolve_json_mode(args)
     cmd_key = _get_command_key(args)
     mutates = cmd_key in MUTATING_COMMANDS
     is_local = cmd_key in LOCAL_COMMANDS
+    _active_profile = getattr(args, "profile", None)
 
     try:
         if getattr(args, "text", False) and getattr(args, "fields", None) is not None:
@@ -1991,10 +1789,10 @@ def main() -> None:
             return
 
         coro = args.func(args)
-        if not is_local:
+        if not is_local and cmd_key != "watch":
             coro = asyncio.wait_for(coro, timeout=DEFAULT_TIMEOUT)
         asyncio.run(coro)
-        if cmd_key not in ("skill show", "schema"):
+        if cmd_key not in ("skill show", "schema", "completion"):
             _maybe_emit_skill_hint()
     except SystemExit:
         raise
@@ -2002,6 +1800,8 @@ def main() -> None:
         code, exit_code, message = classify_error(exc, mutates=mutates)
         _emit_error(code, exit_code, message, json_mode)
         sys.exit(exit_code)
+    finally:
+        _active_profile = None
 
 
 if __name__ == "__main__":
