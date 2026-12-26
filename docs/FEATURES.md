@@ -87,7 +87,7 @@ spruttool history 1155 Temperature --hours 24 --format jsonl
 ## 5. Multi-Home Support & Terminal DX
 
 ### Multi-Profile Configuration (`--profile`)
-Manage multiple SprutHub controllers (e.g., home and cabin) in a single `config.json` under `"profiles"` and switch with `--profile` or `SPRUTHUBCTL_PROFILE`:
+Manage multiple SprutHub controllers (e.g., home and cabin) in a single `config.json` under `"profiles"` and switch with `--profile` or `SPRUTHUB_PROFILE`:
 
 ```json
 {

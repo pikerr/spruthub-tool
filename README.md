@@ -1,4 +1,4 @@
-# SprutHub Tool (`spruttool` / `spruthubctl`)
+# SprutHub Tool (`spruttool`)
 
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
@@ -8,7 +8,7 @@
 High-level **SprutHub** smart home integration for LLM assistants (Antigravity, Claude Desktop, Cursor, Claude Code, Cline, etc.) and system administrators.
 
 Provides two operating modes in a single package:
-1. **On-Demand CLI (`spruttool`, aliases `spruthubctl` / `sprut` / `spruthub-cli`) + Skill** — ultra-lightweight on-demand execution for terminal and AI agents (Antigravity, Claude Code) with zero idle RAM and zero context window overhead (~80 ms per request, 0 bytes RAM when idle).
+1. **On-Demand CLI (`spruttool`, alias `sprut`) + Skill** — ultra-lightweight on-demand execution for terminal and AI agents (Antigravity, Claude Code) with zero idle RAM and zero context window overhead (~80 ms per request, 0 bytes RAM when idle).
 2. **MCP Server (`spruthub-mcp`)** — standard Model Context Protocol server (for clients without terminal access, such as Claude Desktop).
 
 ---
@@ -39,7 +39,7 @@ uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host 
 *(Add `--mcp` to also register the MCP server in Claude Desktop / Cursor)*.
 
 The command automatically:
-1. Saves configuration to `~/.config/spruthubctl/config.json` (`0600`) and syncs legacy `~/.config/spruthub/config.json` if the directory exists.
+1. Saves configuration to `~/.config/spruthub/config.json` (`0600`).
 2. Installs the ready-to-use `spruttool` Agent Skill into `~/.gemini/config/skills/spruttool/`, as well as `~/.claude/skills/spruttool/` and `~/.agents/skills/spruttool/` (if those directories exist).
 3. Verifies connectivity to your SprutHub controller.
 
@@ -54,8 +54,8 @@ flowchart TD
         Terminal["Antigravity / Claude Code / Terminal<br/>(on-demand agents)"]
     end
 
-    subgraph Package["Package spruthubctl"]
-        CLI["CLI & Skill (cli.py)<br/>spruttool (spruthubctl / sprut)<br/>On-Demand (80ms, 0 RAM)"]
+    subgraph Package["spruthub-tool"]
+        CLI["CLI & Skill (cli.py)<br/>spruttool / sprut<br/>On-Demand (80ms, 0 RAM)"]
         MCP["MCP Server (server.py)<br/>spruthub-mcp<br/>Stdio JSON-RPC daemon"]
         Core["SprutHubClient + spruthub_domain<br/>Semantic facade, domain logic & WS transport"]
     end
@@ -73,7 +73,7 @@ flowchart TD
 
 ## Commands & MCP Tools
 
-*(Primary command: `spruttool`; aliases: `spruthubctl`, `sprut`, `spruthub-cli`. Global flags: `--json`, `--text`, `--fields a,b.c`, `--profile NAME`, `--dry-run`; JSON mode is enabled automatically when stdout is not a TTY).*
+*(Primary command: `spruttool`; alias: `sprut`. Global flags: `--json`, `--text`, `--fields a,b.c`, `--profile NAME`, `--dry-run`; JSON mode is enabled automatically when stdout is not a TTY).*
 
 | Category | CLI Command | MCP Tool | Description |
 |---|---|---|---|
@@ -122,11 +122,11 @@ It takes 10 seconds in the SprutHub web UI:
 Only two parameters are required: **hub IP/host** and **local password (token)**.
 
 Configuration is resolved in priority order (highest to lowest):
-1. Environment variables (`SPRUTHUBCTL_*` / `SPRUTHUB_*`: `HOST`/`IP`/`WS_URL`, `TOKEN`, plus optional `SERIAL`, `CID`, `TIMEOUT`, `PROFILE`).
+1. Environment variables (`SPRUTHUB_*`: `HOST`/`IP`/`WS_URL`, `TOKEN`, plus optional `SERIAL`, `CID`, `TIMEOUT`, `PROFILE`).
 2. Local `./config.json` in the working directory.
 3. System config file:
-   * Linux / macOS: `~/.config/spruthubctl/config.json` (or `~/.config/spruthub/config.json`)
-   * Windows: `%APPDATA%\spruthubctl\config.json` (or `%APPDATA%\spruthub\config.json`)
+   * Linux / macOS: `~/.config/spruthub/config.json`
+   * Windows: `%APPDATA%\spruthub\config.json`
 
 Example `config.json`:
 ```json

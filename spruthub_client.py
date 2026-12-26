@@ -49,20 +49,20 @@ def load_config(profile: str | None = None) -> dict[str, Any]:
         except Exception as e:
             logger.debug(f"Failed to load {local_cfg}: {e}")
 
-    # 2. Check XDG / system config (~/.config/spruthubctl/config.json or ~/.config/spruthub/config.json)
+    # 2. Check XDG / system config (~/.config/spruthub/config.json, fallback to legacy spruthubctl)
     sys_cfgs: list[Path] = []
     if os.name == "nt":
         appdata = os.environ.get("APPDATA")
         if appdata:
             sys_cfgs.extend([
-                Path(appdata) / "spruthubctl" / "config.json",
                 Path(appdata) / "spruthub" / "config.json",
+                Path(appdata) / "spruthubctl" / "config.json",
             ])
     else:
         xdg_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
         sys_cfgs.extend([
-            Path(xdg_home) / "spruthubctl" / "config.json",
             Path(xdg_home) / "spruthub" / "config.json",
+            Path(xdg_home) / "spruthubctl" / "config.json",
         ])
 
     for sys_cfg in sys_cfgs:
@@ -79,8 +79,8 @@ def load_config(profile: str | None = None) -> dict[str, Any]:
     # 2.5. Multi-profile merge (explicit param > env var > default_profile in config)
     active_profile = (
         profile
-        or os.environ.get("SPRUTHUBCTL_PROFILE")
         or os.environ.get("SPRUTHUB_PROFILE")
+        or os.environ.get("SPRUTHUBCTL_PROFILE")
         or config.get("default_profile")
     )
     profiles = config.get("profiles")

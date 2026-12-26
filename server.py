@@ -16,7 +16,7 @@ except ImportError:
     print(
         "Error: 'mcp' package is required to run the MCP server daemon.\n"
         "Run via: uvx --from git+https://github.com/pikerr/spruthub-tool[mcp] spruthub-mcp\n"
-        "Or install dependencies with: uv pip install '.[mcp]' (or pip install 'spruthubctl[mcp]')",
+        "Or install dependencies with: uv pip install '.[mcp]'",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -40,7 +40,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     stream=sys.stderr
 )
-logger = logging.getLogger("spruthubctl")
+logger = logging.getLogger("spruthub")
 
 _client: Optional[SprutHubClient] = None
 

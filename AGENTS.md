@@ -1,6 +1,6 @@
 # Instructions for AI Coding Assistants and Agents
 
-This repository provides on-demand SprutHub smart home integration via `spruttool` (CLI aliases: `spruthubctl`, `sprut`) and an optional MCP server (`spruthub-mcp`).
+This repository provides on-demand SprutHub smart home integration via `spruttool` (CLI alias: `sprut`) and an optional MCP server (`spruthub-mcp`).
 
 ## Key Paths
 
@@ -15,7 +15,7 @@ This repository provides on-demand SprutHub smart home integration via `spruttoo
 uvx --from git+https://github.com/pikerr/spruthub-tool spruttool install --host <HOST> --token <TOKEN>
 ```
 
-Add `--mcp` to register the MCP server in Claude Desktop / Cursor. Credentials are saved to `~/.config/spruthubctl/config.json` (`0600`) and synced to legacy `~/.config/spruthub/config.json` if present.
+Add `--mcp` to register the MCP server in Claude Desktop / Cursor. Credentials are saved to `~/.config/spruthub/config.json` (`0600`) with read-only fallback to legacy `~/.config/spruthubctl/config.json`.
 
 For commands, flags, exit codes, and stop rules, read `skills/spruttool/SKILL.md` or run `spruttool schema --json`.
 

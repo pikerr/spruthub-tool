@@ -7,7 +7,7 @@ metadata:
 
 # SprutTool — SprutHub CLI
 
-On-demand CLI (`spruttool`, aliases `spruthubctl` / `sprut`). No background daemon.
+On-demand CLI (`spruttool`, alias `sprut`). No background daemon.
 
 ## Execution
 
@@ -19,9 +19,9 @@ First invocation in a session may use `uvx --refresh`; omit `--refresh` for subs
 
 ## Auth Resolution
 
-1. ENV: `SPRUTHUBCTL_*` / `SPRUTHUB_*` (`HOST`/`IP`/`WS_URL`, `TOKEN`, optional `SERIAL`, `CID`, `TIMEOUT`)
+1. ENV: `SPRUTHUB_*` (`HOST`/`IP`/`WS_URL`, `TOKEN`, optional `SERIAL`, `CID`, `TIMEOUT`, `PROFILE`)
 2. Local: `./config.json`
-3. Config: `~/.config/spruthubctl/config.json` (`0600`), fallback `~/.config/spruthub/config.json`
+3. Config: `~/.config/spruthub/config.json` (`0600`), fallback `~/.config/spruthubctl/config.json`
 
 ## Required Protocol
 

@@ -203,7 +203,7 @@ def get_client(profile: str | None = None) -> SprutHubClient:
         raise CliError(
             "configuration_error",
             3,
-            "SprutHub token (local password) not found. Set SPRUTHUBCTL_TOKEN / SPRUTHUB_TOKEN or save in ~/.config/spruthubctl/config.json",
+            "SprutHub token (local password) not found. Set SPRUTHUB_TOKEN or save in ~/.config/spruthub/config.json",
         )
 
     return SprutHubClient(
@@ -1030,11 +1030,11 @@ _spruttool_completions() {{
         COMPREPLY=( $(compgen -W "${{commands}}" -- "${{cur}}") )
     fi
 }}
-complete -F _spruttool_completions spruttool spruthubctl sprut
+complete -F _spruttool_completions spruttool sprut
 """
     else:
         zsh_cmds = "\n".join(f"        '{c}'" for c in commands)
-        script = f"""#compdef spruttool spruthubctl sprut
+        script = f"""#compdef spruttool sprut
 _spruttool() {{
     local -a commands
     commands=(
@@ -1047,7 +1047,7 @@ _spruttool() {{
             ;;
     esac
 }}
-compdef _spruttool spruttool spruthubctl sprut
+compdef _spruttool spruttool sprut
 """
     print(script, end="")
 
@@ -1139,7 +1139,7 @@ def _maybe_emit_skill_hint() -> None:
     if os.environ.get("AI_AGENT") != "1":
         return
     xdg_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-    ts_file = Path(xdg_home) / "spruthubctl" / ".skill-hint-ts"
+    ts_file = Path(xdg_home) / "spruthub" / ".skill-hint-ts"
     now = time.time()
     try:
         if ts_file.exists() and (now - float(ts_file.read_text(encoding="utf-8").strip())) < 86400:
@@ -1391,15 +1391,13 @@ async def cmd_install(args: argparse.Namespace) -> None:
         "spruttool install --host 192.168.1.100 --token YOUR_TOKEN [--mcp]",
     )
 
-    # Save XDG config (preferred ~/.config/spruthubctl/config.json with legacy fallback)
+    # Save XDG config (~/.config/spruthub/config.json)
     if os.name == "nt":
         appdata = os.environ.get("APPDATA")
-        cfg_dir = Path(appdata) / "spruthubctl" if appdata else Path.home() / ".config" / "spruthubctl"
-        legacy_dir = Path(appdata) / "spruthub" if appdata else Path.home() / ".config" / "spruthub"
+        cfg_dir = Path(appdata) / "spruthub" if appdata else Path.home() / ".config" / "spruthub"
     else:
         xdg_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-        cfg_dir = Path(xdg_home) / "spruthubctl"
-        legacy_dir = Path(xdg_home) / "spruthub"
+        cfg_dir = Path(xdg_home) / "spruthub"
 
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = cfg_dir / "config.json"
@@ -1410,16 +1408,6 @@ async def cmd_install(args: argparse.Namespace) -> None:
     except Exception:
         pass
     print(f"✓ Configuration saved to {cfg_file}")
-
-    # Backward compatibility: also sync to legacy ~/.config/spruthub/config.json if directory exists
-    if legacy_dir.exists():
-        try:
-            legacy_file = legacy_dir / "config.json"
-            with open(legacy_file, "w", encoding="utf-8") as f:
-                json.dump({"host": host, "token": token}, f, indent=2)
-            legacy_file.chmod(0o600)
-        except Exception:
-            pass
 
     # Detect and install skill to known agent directories
     installed_targets = install_skill()
